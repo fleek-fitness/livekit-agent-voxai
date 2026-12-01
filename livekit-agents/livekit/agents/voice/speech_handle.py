@@ -49,6 +49,8 @@ class SpeechHandle:
         # internal tasks used by this generation
         self._tasks: list[asyncio.Task] = []
         self._chat_items: list[llm.ChatItem] = []
+        self._silent_tool_call_id: str | None = None
+        self._output_started = False
         self._num_steps = 1
         self._agent_turn_context: otel_context.Context | None = None
 
@@ -160,6 +162,19 @@ class SpeechHandle:
     @property
     def chat_items(self) -> list[llm.ChatItem]:
         return self._chat_items
+
+    def _is_silent_tool_turn(self) -> bool:
+        if self._output_started or self._silent_tool_call_id is None or len(self.chat_items) != 2:
+            return False
+        call, output = self.chat_items
+        return (
+            isinstance(call, llm.FunctionCall)
+            and isinstance(output, llm.FunctionCallOutput)
+            and call.call_id == output.call_id == self._silent_tool_call_id
+            and not output.is_error
+            and not output.reply_required
+            and not output.output
+        )
 
     def done(self) -> bool:
         return self._done_fut.done()

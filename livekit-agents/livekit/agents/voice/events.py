@@ -92,6 +92,14 @@ class RunContext(Generic[Userdata_T]):
     def userdata(self) -> Userdata_T:
         return self.session.userdata
 
+    def mark_silent_turn(self) -> None:
+        """Mark this tool call as intentionally yielding the turn without speaking.
+
+        Only a completed turn containing this call and its successful empty output,
+        with no playout, can waive the delayed acknowledgement overlap threshold.
+        """
+        self.speech_handle._silent_tool_call_id = self.function_call.call_id
+
     def disallow_interruptions(self) -> None:
         """Disable interruptions for this FunctionCall.
 
