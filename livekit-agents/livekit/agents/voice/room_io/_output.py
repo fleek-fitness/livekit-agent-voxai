@@ -108,6 +108,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._pushed_duration: float = 0.0
         self._source_pushed_duration: float = 0.0
         self._source_discarded_duration: float = 0.0
+        self._tail_discarded = False
         self._interruption_generation = 0
 
         # the playhead sits at `_source_pushed_duration - queued_duration`; `_dry_at` is when
@@ -406,7 +407,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._source_discarded_duration = 0
         self._interrupted_event.clear()
         self._first_frame_event.clear()
-        self.on_playback_finished(playback_position=pushed_duration, interrupted=interrupted)
+        truncated = interrupted or self._tail_discarded
+        self._tail_discarded = False
+        self.on_playback_finished(playback_position=pushed_duration, interrupted=truncated)
         self._set_refilling(False)
 
     def _fade_ring_push(self, frame: rtc.AudioFrame) -> None:
@@ -578,6 +581,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         else:
                             self._source_discarded_duration += queued
                             self._audio_source.clear_queue()
+                        if queued > fade_duration:
+                            self._tail_discarded = True
                         if self._reprime_s > 0:
                             self._watch_source_drain()
                         # the dropped queue never plays, so the next run resumes past it
@@ -654,6 +659,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     self.on_playback_started(created_at=time.time())
                     if not await self._wait_for_resume(interruption_generation):
                         continue
+                self._tail_discarded = False
                 self._source_pushed_duration += frame.duration
                 if self._fade_out_ms > 0:
                     if self._fade_in_remaining > 0:
