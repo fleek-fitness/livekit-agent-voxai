@@ -541,12 +541,20 @@ class _ParticipantAudioOutput(io.AudioOutput):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return
-            self._set_refilling(True)
             self._prebuffer_wakeup.clear()
+            self._set_refilling(True)
             try:
                 await asyncio.wait_for(self._prebuffer_wakeup.wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 return
+
+    async def _wait_for_resume(self, generation: int) -> bool:
+        while generation == self._interruption_generation and not self._interrupted_event.is_set():
+            if self._playback_enabled.is_set():
+                return True
+            self._prebuffer_wakeup.clear()
+            await self._prebuffer_wakeup.wait()
+        return False
 
     async def _forward_audio(self) -> None:
         async for frame in self._audio_buf:
@@ -584,9 +592,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                                 self._fade_in_ms / 1000 * self._sample_rate_hz
                             )
                         continue
-                    await self._playback_enabled.wait()
-                    # drop a paused frame when its original segment was interrupted.
-                    if interruption_generation != self._interruption_generation:
+                    if not await self._wait_for_resume(interruption_generation):
                         continue
                     if self._fade_out_ms > 0:
                         self._fade_in_remaining = int(
@@ -632,18 +638,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         if self._interrupted_event.is_set() and self._flush_task:
                             await self._flush_task
                         continue
-                    if not self._playback_enabled.is_set():
-                        # released by a flush while paused: the queue is empty, so just wait
-                        await self._playback_enabled.wait()
-                        # clear_buffer() sets the interrupt flag at once; the generation only
-                        # moves later, in the playout task, so check both
-                        if (
-                            interruption_generation != self._interruption_generation
-                            or self._interrupted_event.is_set()
-                        ):
-                            if self._interrupted_event.is_set() and self._flush_task:
-                                await self._flush_task
-                            continue
+                    if not await self._wait_for_resume(interruption_generation):
+                        continue
 
                 if not self._first_frame_event.is_set():
                     self._first_frame_event.set()
@@ -654,10 +650,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
                 self._set_refilling(False)
                 # Start/progress/buffering observers may synchronously clear this segment.
-                if (
-                    interruption_generation != self._interruption_generation
-                    or self._interrupted_event.is_set()
-                ):
+                if not await self._wait_for_resume(interruption_generation):
                     continue
                 self._source_pushed_duration += frame.duration
                 if self._fade_out_ms > 0:

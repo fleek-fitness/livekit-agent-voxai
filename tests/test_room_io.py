@@ -990,16 +990,15 @@ async def test_audio_output_drops_a_paused_frame_from_an_interrupted_segment() -
             num_channels=1,
             track_publish_options=rtc.TrackPublishOptions(),
         )
-    playback_enabled = _WaitObservedEvent()
-    playback_enabled.set()
-    output._playback_enabled = playback_enabled
+    pause_or_clear = _WaitObservedEvent()
+    output._prebuffer_wakeup = pause_or_clear
     output._subscribed_fut.set_result(None)  # skip track publish/subscription
     forward_task = asyncio.create_task(output._forward_audio())
 
     try:
         output.pause()
         await output.capture_frame(old_frame)
-        await asyncio.wait_for(playback_enabled.wait_started.wait(), timeout=1.0)
+        await asyncio.wait_for(pause_or_clear.wait_started.wait(), timeout=1.0)
         assert output._audio_buf.empty()
         assert not output._forwarding_idle.is_set()
 

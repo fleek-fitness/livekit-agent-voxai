@@ -494,3 +494,21 @@ async def test_clear_from_playback_started_discards_current_frame(monkeypatch) -
         assert not event.interrupted and event.playback_position == pytest.approx(0.1)
     finally:
         await _stop(out, task)
+
+
+async def test_buffering_listener_can_flush_then_pause_at_release(monkeypatch) -> None:
+    out, source = _make(monkeypatch, prebuffer_ms=100)
+    out._prebuffer_max_wait_s = 60
+    task = asyncio.create_task(out._forward_audio())
+    out.on("playback_buffering", lambda waiting: out.flush() if waiting else out.pause())
+    try:
+        await out.capture_frame(_frame(50))
+        await _settle()
+        assert not out._playback_enabled.is_set()
+        assert not source.captured
+        out.resume()
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert event.playback_position == pytest.approx(0.05)
+    finally:
+        out.resume()
+        await _stop(out, task)
