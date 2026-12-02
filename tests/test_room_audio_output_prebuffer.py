@@ -345,9 +345,7 @@ async def test_refill_suspends_transcript_through_interrupt(monkeypatch) -> None
         await sync.audio_output.capture_frame(_frame(100))
         await asyncio.sleep(0.12)
         assert source.queued_duration == 0
-        await sync.audio_output.capture_frame(_frame(50))
-        await _settle()
-        assert sync._buffering
+        assert sync._buffering  # the source ran dry before any subsequent frame arrived
         await sync.text_output.capture_text("unheard words ")
         await asyncio.sleep(0.3)
         assert sync._impl.synchronized_transcript == ""
@@ -359,3 +357,45 @@ async def test_refill_suspends_transcript_through_interrupt(monkeypatch) -> None
     finally:
         await _stop(out, task)
         await sync.aclose()
+
+
+async def test_clear_partial_frame_rotates_transcript_once(monkeypatch) -> None:
+    from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
+
+    from .fake_io import FakeTextOutput
+
+    out, _ = _make(monkeypatch)
+    sync = TranscriptSynchronizer(next_in_chain_audio=out, next_in_chain_text=FakeTextOutput())
+    sync.audio_output.on_attached()
+    sync.text_output.on_attached()
+    try:
+        await sync.audio_output.capture_frame(_frame(20))
+        sync.audio_output.clear_buffer()
+        rotation = sync._rotate_segment_atask
+        assert rotation is not None
+        sync.audio_output.flush()
+        assert sync._rotate_segment_atask is rotation
+        await sync.barrier()
+    finally:
+        await sync.aclose()
+
+
+async def test_resume_after_pause_keeps_clock_stopped_until_audio_returns(monkeypatch) -> None:
+    out, source = _make(monkeypatch, reprime_ms=100)
+    states = []
+    out.on("playback_buffering", states.append)
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await out.capture_frame(_frame(200))
+        await _settle()
+        out.pause()
+        await _settle()
+        assert source.queued_duration == 0
+        out.resume()
+        assert states == [True]
+        await out.capture_frame(_frame(100))
+        await _settle()
+        assert states == [True, False]
+        out.flush()
+    finally:
+        await _stop(out, task)

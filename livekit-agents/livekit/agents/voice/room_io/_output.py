@@ -73,6 +73,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
             sample_rate, num_channels, samples_per_channel=sample_rate // 20
         )
         # Flush a partial frame before the output runs dry.
+        self._refill_timer: asyncio.TimerHandle | None = None
+        self._refilling = False
         self._bstream_flush_timer: asyncio.TimerHandle | None = None
 
         self._flush_task: asyncio.Task[None] | None = None
@@ -138,7 +140,30 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._forwarding_task = asyncio.create_task(self._forward_audio())
         await self._publish_track()
 
+    def _set_refilling(self, value: bool) -> None:
+        if self._refilling != value:
+            self._refilling = value
+            self.on_playback_buffering(value)
+
+    def _cancel_refill_timer(self) -> None:
+        if self._refill_timer is not None:
+            self._refill_timer.cancel()
+            self._refill_timer = None
+
+    def _watch_source_drain(self) -> None:
+        self._cancel_refill_timer()
+        if self._flush_requested or self._interrupted_event.is_set():
+            return
+        remaining = self._audio_source.queued_duration
+        if remaining > 0:
+            self._refill_timer = asyncio.get_running_loop().call_later(
+                remaining, self._watch_source_drain
+            )
+        else:
+            self._set_refilling(True)
+
     async def aclose(self) -> None:
+        self._cancel_refill_timer()
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
         if self._flush_task:
@@ -173,6 +198,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
         # the answer is complete: release whatever the prebuffer is holding
         self._flush_requested = True
+        self._cancel_refill_timer()
         self._prebuffer_wakeup.set()
 
         if self._flush_task and not self._flush_task.done():
@@ -183,6 +209,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._flush_task = asyncio.create_task(self._wait_for_playout())
 
     def clear_buffer(self) -> None:
+        self._cancel_refill_timer()
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
             self._bstream_flush_timer = None
@@ -353,6 +380,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._interrupted_event.clear()
         self._first_frame_event.clear()
         self.on_playback_finished(playback_position=pushed_duration, interrupted=interrupted)
+        self._set_refilling(False)
 
     def _fade_ring_push(self, frame: rtc.AudioFrame) -> None:
         """Keep a rolling copy of recently captured audio (~2x fade window)."""
@@ -500,6 +528,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                                 continue
                         else:
                             self._audio_source.clear_queue()
+                        if self._reprime_s > 0:
+                            self._watch_source_drain()
                         self._source_discarded_duration += max(queued - fade_duration, 0)
                         # the dropped queue never plays, so the next run resumes past it
                         self._report_run(
@@ -541,20 +571,16 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         _wait_started = time.monotonic()
                         if target_s > 0:
                             if is_reprime:
-                                self.on_playback_buffering(True)
-                            try:
-                                await self._wait_for_prebuffer(
-                                    frame.samples_per_channel,
-                                    target_s=target_s,
-                                    max_wait_s=(
-                                        self._reprime_max_wait_s
-                                        if is_reprime
-                                        else self._prebuffer_max_wait_s
-                                    ),
-                                )
-                            finally:
-                                if is_reprime:
-                                    self.on_playback_buffering(False)
+                                self._set_refilling(True)
+                            await self._wait_for_prebuffer(
+                                frame.samples_per_channel,
+                                target_s=target_s,
+                                max_wait_s=(
+                                    self._reprime_max_wait_s
+                                    if is_reprime
+                                    else self._prebuffer_max_wait_s
+                                ),
+                            )
                         logger.info(
                             "playout_prebuffer_wait waited_ms=%d since_dry_ms=%d",
                             int((time.monotonic() - _wait_started) * 1000),
@@ -595,7 +621,12 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     self._fade_ring_push(frame)
                 dry_at = time.time() + self._audio_source.queued_duration + frame.duration
                 await self._audio_source.capture_frame(frame)
+                if interruption_generation != self._interruption_generation:
+                    continue
                 self._dry_at = dry_at
+                if self._reprime_s > 0:
+                    self._set_refilling(False)
+                    self._watch_source_drain()
             finally:
                 self._forwarding_idle.set()
 
