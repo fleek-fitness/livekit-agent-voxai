@@ -456,8 +456,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
         cannot hold the output forever. While paused nothing is played: the wait (and its
         time limit) resumes after resume(), and the amount held is judged again then.
         """
+        loop = asyncio.get_running_loop()
         target_samples = round(target_s * self._sample_rate_hz)
-        deadline = time.monotonic() + max_wait_s
+        deadline = loop.time() + max_wait_s
         while True:
             if self._flush_requested or self._interrupted_event.is_set():
                 return
@@ -465,7 +466,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 # paused: wait for resume/flush/clear, then judge again with a fresh limit
                 self._prebuffer_wakeup.clear()
                 await self._prebuffer_wakeup.wait()
-                deadline = time.monotonic() + max_wait_s
+                deadline = loop.time() + max_wait_s
                 continue
             queued_samples = held_samples + self._buffered_samples
             if queued_samples >= target_samples:
@@ -473,7 +474,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
             if queued_samples + self._audio_bstream.buffered_samples_per_channel >= target_samples:
                 self._flush_bstream(force=True)
                 return
-            remaining = deadline - time.monotonic()
+            remaining = deadline - loop.time()
             if remaining <= 0:
                 return
             self._prebuffer_wakeup.clear()
@@ -495,6 +496,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         fade_duration = 0.0
                         if self._fade_out_ms > 0:
                             fade_duration = await self._play_fade_tail()
+                            if interruption_generation != self._interruption_generation:
+                                continue
                         else:
                             self._audio_source.clear_queue()
                         self._source_discarded_duration += max(queued - fade_duration, 0)
@@ -537,15 +540,21 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     if target_s > 0 or is_reprime:
                         _wait_started = time.monotonic()
                         if target_s > 0:
-                            await self._wait_for_prebuffer(
-                                frame.samples_per_channel,
-                                target_s=target_s,
-                                max_wait_s=(
-                                    self._reprime_max_wait_s
-                                    if is_reprime
-                                    else self._prebuffer_max_wait_s
-                                ),
-                            )
+                            if is_reprime:
+                                self.on_playback_buffering(True)
+                            try:
+                                await self._wait_for_prebuffer(
+                                    frame.samples_per_channel,
+                                    target_s=target_s,
+                                    max_wait_s=(
+                                        self._reprime_max_wait_s
+                                        if is_reprime
+                                        else self._prebuffer_max_wait_s
+                                    ),
+                                )
+                            finally:
+                                if is_reprime:
+                                    self.on_playback_buffering(False)
                         logger.info(
                             "playout_prebuffer_wait waited_ms=%d since_dry_ms=%d",
                             int((time.monotonic() - _wait_started) * 1000),

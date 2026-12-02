@@ -430,6 +430,8 @@ class _SegmentSynchronizerImpl:
                 delay = 0
 
             await self._sleep_if_not_closed(delay / 2.0)
+            if self._interrupted:
+                return
             self._out_ch.send_nowait(
                 TimedString(word, end_time=time.time() - self._start_wall_time)
             )
@@ -447,8 +449,13 @@ class _SegmentSynchronizerImpl:
         return hyphens
 
     async def _sleep_if_not_closed(self, delay: float) -> None:
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait([self._close_future], timeout=delay)
+        deadline = time.time() - self._paused_duration + delay
+        while not self.closed:
+            await self._output_enabled_ev.wait()
+            remaining = deadline - (time.time() - self._paused_duration)
+            if remaining <= 0:
+                return
+            await asyncio.wait([self._close_future], timeout=remaining)
 
     async def aclose(self) -> None:
         if self.closed:
@@ -513,6 +520,7 @@ class TranscriptSynchronizer:
         self._closed = False
 
         # track pause state at the synchronizer level to apply to new impls after rotation
+        self._buffering = False
         self._paused = False
 
         # warn once per enabled cycle when only one of audio/text is detached; reset when
@@ -587,7 +595,7 @@ class TranscriptSynchronizer:
         )
 
         # apply the current pause state to the new impl
-        if self._paused:
+        if self._paused or self._buffering:
             self._impl.pause()
 
     def rotate_segment(self) -> None:
@@ -727,19 +735,27 @@ class _SyncedAudioOutput(io.AudioOutput):
         super().on_detached()
         self._synchronizer._on_attachment_changed(audio_attached=False)
 
+    def _sync_playback_clock(self) -> None:
+        if not self._synchronizer._impl.closed:
+            if self._synchronizer._paused or self._synchronizer._buffering:
+                self._synchronizer._impl.pause()
+            else:
+                self._synchronizer._impl.resume()
+
+    def on_playback_buffering(self, buffering: bool) -> None:
+        super().on_playback_buffering(buffering)
+        self._synchronizer._buffering = buffering
+        self._sync_playback_clock()
+
     def pause(self) -> None:
         super().pause()
-        # track pause state at synchronizer level so it persists across segment rotations
         self._synchronizer._paused = True
-        if not self._synchronizer._impl.closed:
-            self._synchronizer._impl.pause()
+        self._sync_playback_clock()
 
     def resume(self) -> None:
         super().resume()
-        # track pause state at synchronizer level so it persists across segment rotations
         self._synchronizer._paused = False
-        if not self._synchronizer._impl.closed:
-            self._synchronizer._impl.resume()
+        self._sync_playback_clock()
 
 
 class _SyncedTextOutput(io.TextOutput):
