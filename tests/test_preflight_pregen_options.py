@@ -455,3 +455,51 @@ async def test_lagging_interim_that_is_a_prefix_keeps_the_candidate(ignore_prefi
         else:
             assert h.activity._preemptive_generation is None
             assert h.outcomes[-1].reason == "preflight_stale"
+
+
+@pytest.mark.parametrize(
+    ("primary_interim", "primary_final", "expected"),
+    [(None, None, ""), ("주 연결 말", None, "주 연결 말"), (None, "보조 후보", "보조 후보")],
+)
+async def test_unconfirmed_preflight_cannot_be_promoted_on_shutdown(
+    primary_interim: str | None, primary_final: str | None, expected: str
+) -> None:
+    async with _harness({"cancel_on_preflight_stale": True}) as h:
+        if primary_interim:
+            await h.interim(primary_interim)
+        await h.recognition._on_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
+                alternatives=[
+                    stt.SpeechData(
+                        language="ko",
+                        text="보조 후보",
+                        confidence=1.0,
+                        metadata={"preflight_unconfirmed": True},
+                    )
+                ],
+            )
+        )
+        candidate = h.activity._preemptive_generation
+        assert candidate is not None
+        if primary_final:
+            await h.final(primary_final)
+            assert h.activity._preemptive_generation is candidate
+        ar = h.recognition
+        ar._stt = object()
+        ar._closing = asyncio.Event()
+        ar._commit_user_turn_atask = None
+        ar._transcript_span = None
+        ar._run_eou_detection = lambda *args, **kwargs: h.activity.on_end_of_turn(
+            _end_of_turn(ar._audio_transcript)
+        )
+        h.activity._new_turns_blocked = True
+        h.session._closing = True
+        try:
+            result = await ar._commit_user_turn(audio_detached=False, transcript_timeout=0)
+            assert result == expected
+            assert h.agent.chat_ctx.items[-1].text_content == expected
+            assert h.activity._preemptive_generation is None
+            assert candidate.speech_handle.interrupted
+        finally:
+            h.session._closing = False
