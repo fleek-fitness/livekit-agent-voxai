@@ -365,6 +365,8 @@ async def test_clear_partial_frame_rotates_transcript_once(monkeypatch) -> None:
         sync.audio_output.clear_buffer()
         rotation = sync._rotate_segment_atask
         assert rotation is not None
+        await sync.barrier()
+        await sync.text_output.capture_text("next answer ")
         sync.audio_output.flush()
         assert sync._rotate_segment_atask is rotation
         await sync.barrier()
@@ -512,6 +514,23 @@ async def test_buffering_listener_can_flush_then_pause_at_release(monkeypatch) -
         event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
         assert event.playback_position == pytest.approx(0.05)
         assert len(starts) == 1
+    finally:
+        out.resume()
+        await _stop(out, task)
+
+
+async def test_pause_discarding_last_audio_reports_partial_playout(monkeypatch) -> None:
+    out, _ = _make(monkeypatch, prebuffer_ms=0)
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await out.capture_frame(_frame(200))
+        await _settle()
+        out.pause()
+        await _settle()
+        out.flush()
+        finished = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert finished.interrupted
+        assert 0 < finished.playback_position < 0.2
     finally:
         out.resume()
         await _stop(out, task)
