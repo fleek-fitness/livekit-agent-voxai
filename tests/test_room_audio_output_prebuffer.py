@@ -331,4 +331,3 @@ async def test_clear_partial_first_frame_finishes_segment_once(monkeypatch) -> N
     assert finished == [event]
     assert event.interrupted and event.playback_position == 0
     assert not source.captured
-    await out.aclose()
