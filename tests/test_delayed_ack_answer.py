@@ -343,7 +343,7 @@ async def test_ack_overlapping_a_completed_silent_tool_turn(case: str, answered:
         reply_required=case == "followup",
     )
     if case != "unmarked":
-        RunContext(session=MagicMock(), speech_handle=speech, function_call=call).mark_silent_turn()
+        speech._silent_tool_call_id = call.call_id
     speech._item_added([call, output])
     if case == "mixed":
         speech._item_added([llm.FunctionCall(call_id="call-2", name="lookup", arguments="{}")])
