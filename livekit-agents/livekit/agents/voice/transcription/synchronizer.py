@@ -151,7 +151,8 @@ class _SegmentSynchronizerImpl:
         self._start_wall_time: float | None = None
         self._start_fut: asyncio.Event = asyncio.Event()
 
-        self._paused_wall_time: float | None = None
+        self._start_monotonic: float | None = None
+        self._paused_monotonic: float | None = None
         self._paused_duration: float = 0.0
         self._output_enabled_ev = asyncio.Event()
         self._output_enabled_ev.set()
@@ -203,6 +204,7 @@ class _SegmentSynchronizerImpl:
             return
 
         self._start_wall_time = start_time
+        self._start_monotonic = asyncio.get_running_loop().time() - (time.time() - start_time)
         self._start_fut.set()
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
@@ -274,8 +276,8 @@ class _SegmentSynchronizerImpl:
             )
             return
 
-        if self._paused_wall_time is None:
-            self._paused_wall_time = time.time()
+        if self._paused_monotonic is None:
+            self._paused_monotonic = asyncio.get_running_loop().time()
         self._output_enabled_ev.clear()
 
     def resume(self) -> None:
@@ -285,15 +287,15 @@ class _SegmentSynchronizerImpl:
             )
             return
 
-        if self._paused_wall_time is not None:
-            if self._start_wall_time is not None:
+        if self._paused_monotonic is not None:
+            if self._start_monotonic is not None:
                 # use max() to handle the case where pause() was called before the first audio
                 # frame was pushed (i.e., before _start_wall_time was set). This can happen when
                 # a new impl is created while the synchronizer is already paused.
-                self._paused_duration += time.time() - max(
-                    self._start_wall_time, self._paused_wall_time
+                self._paused_duration += asyncio.get_running_loop().time() - max(
+                    self._start_monotonic, self._paused_monotonic
                 )
-            self._paused_wall_time = None
+            self._paused_monotonic = None
         self._output_enabled_ev.set()
 
     def _reestimate_speed(self) -> None:
@@ -401,7 +403,10 @@ class _SegmentSynchronizerImpl:
             # releases the clean text once it completes.
             clean_word = self._pacing_stripper.push(word)
             word_hyphens = len(self._calc_hyphens(clean_word)) if clean_word.strip() else 0
-            elapsed = time.time() - self._start_wall_time - self._paused_duration
+            assert self._start_monotonic is not None
+            elapsed = (
+                asyncio.get_running_loop().time() - self._start_monotonic - self._paused_duration
+            )
 
             d_hyphens = 0
             if (annotated := self._audio_data.annotated_rate) and (
@@ -449,10 +454,11 @@ class _SegmentSynchronizerImpl:
         return hyphens
 
     async def _sleep_if_not_closed(self, delay: float) -> None:
-        deadline = time.time() - self._paused_duration + delay
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() - self._paused_duration + delay
         while not self.closed:
             await self._output_enabled_ev.wait()
-            remaining = deadline - (time.time() - self._paused_duration)
+            remaining = deadline - (loop.time() - self._paused_duration)
             if remaining <= 0:
                 return
             await asyncio.wait([self._close_future], timeout=remaining)

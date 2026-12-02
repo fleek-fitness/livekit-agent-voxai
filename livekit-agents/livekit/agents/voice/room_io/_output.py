@@ -150,11 +150,11 @@ class _ParticipantAudioOutput(io.AudioOutput):
             self._refill_timer.cancel()
             self._refill_timer = None
 
-    def _watch_source_drain(self) -> None:
+    def _watch_source_drain(self, submitted: float = 0.0) -> None:
         self._cancel_refill_timer()
         if self._flush_requested or self._interrupted_event.is_set():
             return
-        remaining = self._audio_source.queued_duration
+        remaining = self._audio_source.queued_duration + submitted
         if remaining > 0:
             self._refill_timer = asyncio.get_running_loop().call_later(
                 remaining, self._watch_source_drain
@@ -409,7 +409,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
             samples_per_channel=frame.samples_per_channel,
         )
 
-    async def _play_fade_tail(self) -> float:
+    async def _play_fade_tail(self, *, paused: bool = False) -> float:
         """Replace the instant clear_queue with a short gain-ramped tail.
 
         Clears the source queue immediately (same reactivity as stock), then
@@ -424,6 +424,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
             return 0.0
 
         queued = self._audio_source.queued_duration
+        if paused:
+            self._source_discarded_duration += queued
         self._audio_source.clear_queue()
         if queued <= 0 or not self._fade_ring:
             return 0.0
@@ -464,10 +466,15 @@ class _ParticipantAudioOutput(io.AudioOutput):
             num_channels=self._num_channels,
             samples_per_channel=n,
         )
+        generation = self._interruption_generation
+        if paused:
+            self._source_discarded_duration -= tail.duration
         try:
             await self._audio_source.capture_frame(tail)
             await self._audio_source.wait_for_playout()
         except Exception:
+            if paused and generation == self._interruption_generation:
+                self._source_discarded_duration += tail.duration
             logger.debug("fade tail capture failed", exc_info=True)
             return 0.0
         finally:
@@ -523,14 +530,14 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     if queued > 0 or self._dry_at is not None:
                         fade_duration = 0.0
                         if self._fade_out_ms > 0:
-                            fade_duration = await self._play_fade_tail()
+                            fade_duration = await self._play_fade_tail(paused=True)
                             if interruption_generation != self._interruption_generation:
                                 continue
                         else:
+                            self._source_discarded_duration += queued
                             self._audio_source.clear_queue()
                         if self._reprime_s > 0:
                             self._watch_source_drain()
-                        self._source_discarded_duration += max(queued - fade_duration, 0)
                         # the dropped queue never plays, so the next run resumes past it
                         self._report_run(
                             offset=self._source_pushed_duration - queued + fade_duration,
@@ -620,12 +627,14 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         frame = self._apply_fade_in(frame)
                     self._fade_ring_push(frame)
                 dry_at = time.time() + self._audio_source.queued_duration + frame.duration
+                if self._reprime_s > 0:
+                    self._set_refilling(False)
+                    self._watch_source_drain(submitted=frame.duration)
                 await self._audio_source.capture_frame(frame)
                 if interruption_generation != self._interruption_generation:
                     continue
                 self._dry_at = dry_at
                 if self._reprime_s > 0:
-                    self._set_refilling(False)
                     self._watch_source_drain()
             finally:
                 self._forwarding_idle.set()
