@@ -253,6 +253,9 @@ class AudioOutput(
             return
 
         self.__playback_finished_count += 1
+        if self.__playback_finished_count == self.__playback_segments_count:
+            # A leaf can finish the current segment from clear_buffer(), before flush().
+            self.__capturing = False
         self.__playback_finished_event.set()
 
         ev = PlaybackFinishedEvent(
@@ -471,6 +474,8 @@ class _AudioSinkProxy(AudioOutput):
             # all it said is how much played; the offset is the segment's to supply
             self._report_run(ev.playback_position)
 
+        if self._pending_playback_count == 1:
+            self._capturing = False
         super()._forward_next_playback_finished(ev)
 
     @property
