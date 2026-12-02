@@ -46,7 +46,7 @@ class _ClockAudioSource:
         await asyncio.sleep(self.queued_duration)
 
 
-def _make(monkeypatch, *, prebuffer_ms: int = PRE_MS, reprime_ms: int = 0):
+def _make(monkeypatch, *, prebuffer_ms: int = PRE_MS, reprime_ms: int = 0, fade_out_ms: int = 0):
     monkeypatch.setattr(output_module.rtc, "AudioSource", _ClockAudioSource)
     out = _ParticipantAudioOutput(
         room=object(),
@@ -55,6 +55,7 @@ def _make(monkeypatch, *, prebuffer_ms: int = PRE_MS, reprime_ms: int = 0):
         track_publish_options=None,
         prebuffer_ms=prebuffer_ms,
         reprime_ms=reprime_ms,
+        fade_out_ms=fade_out_ms,
     )
     out._subscribed_fut.set_result(None)
     return out, out._audio_source
@@ -398,4 +399,63 @@ async def test_resume_after_pause_keeps_clock_stopped_until_audio_returns(monkey
         assert states == [True, False]
         out.flush()
     finally:
+        await _stop(out, task)
+
+
+async def test_interrupt_counts_only_played_pause_fade(monkeypatch) -> None:
+    out, source = _make(monkeypatch, prebuffer_ms=0, fade_out_ms=50)
+    progress = []
+    out.on("playback_progressed", progress.append)
+    cleared = []
+    clear_queue = source.clear_queue
+
+    def record_clear():
+        cleared.append(source.queued_duration)
+        clear_queue()
+
+    monkeypatch.setattr(source, "clear_queue", record_clear)
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await out.capture_frame(_frame(200))
+        await asyncio.sleep(0.02)
+        out.pause()
+        await asyncio.sleep(0.005)
+        assert 0 < source.queued_duration < 0.05
+        out.clear_buffer()
+        out.flush()
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert event.interrupted
+        before_fade, remaining_fade = cleared
+        expected = 0.2 - before_fade + source.captured[-1][1].duration - remaining_fade
+        assert event.playback_position == pytest.approx(expected, abs=0.001)
+        assert sum(run.duration for run in progress) == pytest.approx(expected, abs=0.001)
+        assert out._source_discarded_duration == 0
+    finally:
+        await _stop(out, task)
+
+
+async def test_refill_clock_resumes_before_capture_returns(monkeypatch) -> None:
+    out, source = _make(monkeypatch, prebuffer_ms=0, reprime_ms=50)
+    task = asyncio.create_task(out._forward_audio())
+    released = asyncio.Event()
+    try:
+        await out.capture_frame(_frame(50))
+        await asyncio.sleep(0.06)
+        assert out._refilling
+        original_capture = source.capture_frame
+
+        async def slow_capture(frame):
+            await original_capture(frame)
+            await released.wait()
+
+        monkeypatch.setattr(source, "capture_frame", slow_capture)
+        await out.capture_frame(_frame(50))
+        await asyncio.sleep(0.01)
+        assert not out._refilling
+        await asyncio.sleep(0.05)
+        assert out._refilling
+        released.set()
+        out.flush()
+    finally:
+        released.set()
         await _stop(out, task)
