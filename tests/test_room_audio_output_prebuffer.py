@@ -362,10 +362,13 @@ async def test_clear_partial_frame_rotates_transcript_once(monkeypatch) -> None:
     sync.text_output.on_attached()
     try:
         await sync.audio_output.capture_frame(_frame(20))
+        await sync.text_output.capture_text("old answer ")
         sync.audio_output.clear_buffer()
         rotation = sync._rotate_segment_atask
         assert rotation is not None
         await sync.barrier()
+        sync.text_output.flush()
+        assert not sync._impl.text_input_ended
         await sync.text_output.capture_text("next answer ")
         sync.audio_output.flush()
         assert sync._rotate_segment_atask is rotation
