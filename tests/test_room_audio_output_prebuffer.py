@@ -362,10 +362,13 @@ async def test_clear_partial_frame_rotates_transcript_once(monkeypatch) -> None:
     sync.text_output.on_attached()
     try:
         await sync.audio_output.capture_frame(_frame(20))
+        await sync.text_output.capture_text("old answer ")
         sync.audio_output.clear_buffer()
         rotation = sync._rotate_segment_atask
         assert rotation is not None
         await sync.barrier()
+        sync.text_output.flush()
+        assert not sync._impl.text_input_ended
         await sync.text_output.capture_text("next answer ")
         sync.audio_output.flush()
         assert sync._rotate_segment_atask is rotation
@@ -534,3 +537,28 @@ async def test_pause_discarding_last_audio_reports_partial_playout(monkeypatch) 
     finally:
         out.resume()
         await _stop(out, task)
+
+
+async def test_clear_after_text_end_then_complete_text_only_turn(monkeypatch) -> None:
+    from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
+
+    from .fake_io import FakeTextOutput
+
+    out, _ = _make(monkeypatch)
+    sync = TranscriptSynchronizer(next_in_chain_audio=out, next_in_chain_text=FakeTextOutput())
+    sync.audio_output.on_attached()
+    sync.text_output.on_attached()
+    try:
+        await sync.audio_output.capture_frame(_frame(10))
+        await sync.text_output.capture_text("old ")
+        sync.text_output.flush()
+        sync.audio_output.clear_buffer()
+        await sync.barrier()
+        new_impl = sync._impl
+        await sync.text_output.capture_text("text only ")
+        sync.text_output.flush()
+        sync.audio_output.flush()
+        await sync.barrier()
+        assert sync._impl is not new_impl
+    finally:
+        await sync.aclose()

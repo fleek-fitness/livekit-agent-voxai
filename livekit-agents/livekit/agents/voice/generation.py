@@ -787,7 +787,14 @@ async def forward_generation(
         if audio_output is not None:
             assert playout_fut is not None
             playback_ev = playout_fut.result()
-            out.played = "full"
+            own_segment = (
+                audio_out is not None
+                and audio_output.captured_playout_segments > audio_out.captured_segments_before
+            )
+            if playback_ev.interrupted and own_segment:
+                out.played = "partial" if playback_ev.playback_position > 0 else "skipped"
+            else:
+                out.played = "full"
             out.playback_position = playback_ev.playback_position
             out.synchronized_transcript = playback_ev.synchronized_transcript
         elif text_out is not None and text_out.text:

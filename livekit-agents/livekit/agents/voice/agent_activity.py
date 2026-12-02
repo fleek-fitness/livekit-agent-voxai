@@ -3657,27 +3657,33 @@ class AgentActivity(RecognitionHooks):
         if tee is not None:
             await tee.aclose()
 
-        # use synchronized transcript when available after interruption
+        # The sink can truncate queued audio on pause even when the handle completed.
         forwarded_text = text_out.text if text_out else ""
-        if speech_handle.interrupted and audio_output is not None:
+        interrupted = speech_handle.interrupted
+        if audio_output is not None:
             playback_ev = await audio_output.wait_for_playout()
-
             played_own_frame = (
                 audio_out is not None
                 and audio_output.captured_playout_segments > audio_out.captured_segments_before
             )
-            if (
-                audio_out is not None
-                and played_own_frame
-                and (
-                    (audio_out.first_frame_fut.done() and not audio_out.first_frame_fut.cancelled())
-                    or playback_ev.playback_position > 0
-                )
-            ):
-                if playback_ev.synchronized_transcript is not None:
-                    forwarded_text = playback_ev.synchronized_transcript
-            else:
-                forwarded_text = ""
+            interrupted = interrupted or (played_own_frame and playback_ev.interrupted)
+            if interrupted:
+                if (
+                    played_own_frame
+                    and audio_out is not None
+                    and (
+                        (
+                            audio_out.first_frame_fut.done()
+                            and not audio_out.first_frame_fut.cancelled()
+                        )
+                        or playback_ev.playback_position > 0
+                    )
+                ):
+                    if playback_ev.synchronized_transcript is not None:
+                        forwarded_text = playback_ev.synchronized_transcript
+                else:
+                    forwarded_text = ""
+        current_span.set_attribute(trace_types.ATTR_SPEECH_INTERRUPTED, interrupted)
         current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
 
         assistant_metrics: llm.MetricsReport = {}
@@ -3709,7 +3715,7 @@ class AgentActivity(RecognitionHooks):
             msg = self._agent._chat_ctx.add_message(
                 role="assistant",
                 content=forwarded_text,
-                interrupted=speech_handle.interrupted,
+                interrupted=interrupted,
                 created_at=started_speaking_at if started_speaking_at is not None else time.time(),
                 metrics=assistant_metrics,
             )
@@ -4345,7 +4351,8 @@ class AgentActivity(RecognitionHooks):
                 role="assistant",
                 content=forwarded_text,
                 id=llm_gen_data.id,
-                interrupted=speech_handle.interrupted,
+                interrupted=speech_handle.interrupted
+                or any(out.played == "partial" for out in segment_outputs),
                 created_at=reply_started_at,
                 metrics=assistant_metrics,
                 **extra_kwargs,
