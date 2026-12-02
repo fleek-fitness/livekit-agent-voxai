@@ -2880,18 +2880,29 @@ class AgentActivity(RecognitionHooks):
         if not transcript_text.strip():
             reasons.append("empty_transcript")
 
+        answered_silent_turn = False
         user_ended_at = self._last_user_speech_end_time
         if finished is None or user_ended_at is None:
             reasons.append("no_user_audio_timing")
         elif user_ended_at <= finished[1] + _DELAYED_ACK_MIN_USER_SPEECH_AFTER_AGENT_END:
-            reasons.append("user_audio_ended_with_agent")
+            # A silent yield has no playout for the caller to talk over. Keep all
+            # completion, queue, timing-presence and agent-side guards above.
+            if not reasons and speech is not None and speech._is_silent_tool_turn():
+                answered_silent_turn = True
+            else:
+                reasons.append("user_audio_ended_with_agent")
 
         decision = not reasons
         logger.info(
             "delayed_ack_as_answer",
             extra={
                 "decision": decision,
-                "reasons": reasons or ["answer_after_completed_agent_speech"],
+                "reasons": reasons
+                or [
+                    "answer_after_silent_tool_turn"
+                    if answered_silent_turn
+                    else "answer_after_completed_agent_speech"
+                ],
             },
         )
         return decision
@@ -3660,6 +3671,7 @@ class AgentActivity(RecognitionHooks):
             nonlocal started_speaking_at, started_forwarding_at
             try:
                 started_speaking_at = fut.result() or time.time()
+                speech_handle._output_started = True
                 started_forwarding_at = (
                     audio_out.started_forwarding_at
                     if audio_out and audio_out.started_forwarding_at is not None
@@ -4221,6 +4233,7 @@ class AgentActivity(RecognitionHooks):
                 return
             try:
                 started_speaking_at = fut.result() or time.time()
+                speech_handle._output_started = True
                 started_forwarding_at = (
                     audio_out.started_forwarding_at
                     if audio_out and audio_out.started_forwarding_at is not None
@@ -4922,6 +4935,7 @@ class AgentActivity(RecognitionHooks):
                 return
             try:
                 started_speaking_at = fut.result() or time.time()
+                speech_handle._output_started = True
                 started_forwarding_at = (
                     audio_out.started_forwarding_at
                     if audio_out and audio_out.started_forwarding_at is not None
