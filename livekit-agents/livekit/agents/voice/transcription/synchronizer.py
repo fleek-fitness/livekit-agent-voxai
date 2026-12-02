@@ -684,8 +684,10 @@ class _SyncedAudioOutput(io.AudioOutput):
             return
 
         if not self._pushed_duration:
-            # in case there is no audio after text was pushed, rotate the segment
-            self._synchronizer.rotate_segment()
+            # A synchronous clear may already have closed this segment.
+            rotation = self._synchronizer._rotate_segment_atask
+            if rotation is None or rotation.done():
+                self._synchronizer.rotate_segment()
             return
 
         self._synchronizer._impl.end_audio_input()
