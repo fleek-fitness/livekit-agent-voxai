@@ -374,6 +374,8 @@ class _ToolExecutor:
                 if isinstance(output, BaseException):
                     first_update_fut.set_exception(output)
                 else:
+                    if output is None and run_ctx._silent_turn_requested:
+                        run_ctx.speech_handle._silent_tool_call_id = call_id
                     first_update_fut.set_result(output)
                 return output
 
