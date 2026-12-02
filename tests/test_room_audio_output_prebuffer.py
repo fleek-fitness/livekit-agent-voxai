@@ -453,14 +453,19 @@ async def test_refill_clock_resumes_before_capture_returns(monkeypatch) -> None:
         await _stop(out, task)
 
 
-async def test_partial_clear_then_capture_through_proxy_waits_for_new_playout(monkeypatch) -> None:
+@pytest.mark.parametrize("first_ms", [10, 50])
+async def test_partial_clear_then_capture_through_proxy_waits_for_new_playout(
+    monkeypatch, first_ms
+) -> None:
     from livekit.agents.voice.io import _AudioSinkProxy
 
-    out, _ = _make(monkeypatch, prebuffer_ms=0)
+    out, _ = _make(monkeypatch, prebuffer_ms=100)
     proxy = _AudioSinkProxy(out)
     task = asyncio.create_task(out._forward_audio())
     try:
-        await proxy.capture_frame(_frame(10))
+        await proxy.capture_frame(_frame(first_ms))
+        if first_ms == 50:
+            await _settle()
         proxy.clear_buffer()
         first = await proxy.wait_for_playout()
         assert first.interrupted and first.playback_position == 0
@@ -470,4 +475,40 @@ async def test_partial_clear_then_capture_through_proxy_waits_for_new_playout(mo
         assert not second.interrupted
         assert second.playback_position == pytest.approx(0.05)
     finally:
+        await _stop(out, task)
+
+
+async def test_clear_from_playback_started_discards_current_frame(monkeypatch) -> None:
+    out, source = _make(monkeypatch)
+    out.once("playback_started", lambda _: out.clear_buffer())
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await out.capture_frame(_frame(100))
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert event.interrupted and event.playback_position == 0
+        assert not source.captured
+        assert not out._first_frame_event.is_set()
+        await out.capture_frame(_frame(100))
+        out.flush()
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert not event.interrupted and event.playback_position == pytest.approx(0.1)
+    finally:
+        await _stop(out, task)
+
+
+async def test_buffering_listener_can_flush_then_pause_at_release(monkeypatch) -> None:
+    out, source = _make(monkeypatch, prebuffer_ms=100)
+    out._prebuffer_max_wait_s = 60
+    task = asyncio.create_task(out._forward_audio())
+    out.on("playback_buffering", lambda waiting: out.flush() if waiting else out.pause())
+    try:
+        await out.capture_frame(_frame(50))
+        await _settle()
+        assert not out._playback_enabled.is_set()
+        assert not source.captured
+        out.resume()
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert event.playback_position == pytest.approx(0.05)
+    finally:
+        out.resume()
         await _stop(out, task)

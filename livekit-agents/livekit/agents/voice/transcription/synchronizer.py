@@ -750,9 +750,9 @@ class _SyncedAudioOutput(io.AudioOutput):
                 self._synchronizer._impl.resume()
 
     def on_playback_buffering(self, buffering: bool) -> None:
-        super().on_playback_buffering(buffering)
         self._synchronizer._buffering = buffering
         self._sync_playback_clock()
+        super().on_playback_buffering(buffering)
 
     def pause(self) -> None:
         super().pause()
