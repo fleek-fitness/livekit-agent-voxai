@@ -261,3 +261,33 @@ async def test_interrupted_commit_stays_skipped_without_any_capture() -> None:
     assert out.audio_out is not None
     assert audio_output.captured_playout_segments == out.audio_out.captured_segments_before
     assert out.played == "skipped"
+
+
+async def test_truncated_sink_playout_commits_only_synchronized_text() -> None:
+    class TruncatedOutput(_NoStartNotifyOutput):
+        def on_playback_finished(self, **kwargs) -> None:
+            super().on_playback_finished(
+                playback_position=0.02, interrupted=True, synchronized_transcript="heard"
+            )
+
+    async def frames() -> AsyncIterable[rtc.AudioFrame]:
+        yield _make_frame()
+
+    async def text() -> AsyncIterable[str]:
+        yield "heard and unheard"
+
+    handle = SpeechHandle.create()
+    result = await forward_generation(
+        speech_handle=handle,
+        audio_output=TruncatedOutput(),
+        text_output=None,
+        audio_source=frames(),
+        text_source=text(),
+        on_first_frame=lambda *_: None,
+        reconcile_playout_pause=lambda: None,
+    )
+    assert not handle.interrupted
+    assert result.played == "partial"
+    assert result.forwarded_text == "heard"
+    assert result.audio_out is not None
+    result.audio_out.first_frame_fut.cancel()
