@@ -1989,11 +1989,15 @@ class AudioRecognition:
                 extra={"lk.pii.user_transcript": transcript, "language": self._last_language},
             )
 
-            # still need to increment it as it's used for turn detection,
-            self._record_final_transcript_time()
-            # preflight transcript includes all pre-committed transcripts (including final transcript from the previous STT run)
+            # A secondary recognizer can speculate, but its text is not a primary
+            # interim and must never be promoted to final during session shutdown.
+            unconfirmed = (ev.alternatives[0].metadata or {}).get("preflight_unconfirmed") is True
+            if not unconfirmed:
+                # Existing primary-provider preflights retain their old behavior.
+                self._record_final_transcript_time()
+                self._audio_interim_transcript = transcript
+            # Preflight includes all previously committed transcripts.
             self._audio_preflight_transcript = (self._audio_transcript + " " + transcript).lstrip()
-            self._audio_interim_transcript = transcript
 
             if use_stt_speaking_time:
                 self._last_speaking_time = stt_last_speaking_time
