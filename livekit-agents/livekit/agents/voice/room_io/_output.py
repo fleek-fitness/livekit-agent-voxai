@@ -641,9 +641,6 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     if not await self._wait_for_resume(interruption_generation):
                         continue
 
-                if not self._first_frame_event.is_set():
-                    self._first_frame_event.set()
-                    self.on_playback_started(created_at=time.time())
                 if self._dry_at is not None and time.time() >= self._dry_at:
                     # the source ran out before this frame arrived
                     self._report_run(offset=self._source_pushed_duration, ended_at=self._dry_at)
@@ -652,6 +649,11 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 # Start/progress/buffering observers may synchronously clear this segment.
                 if not await self._wait_for_resume(interruption_generation):
                     continue
+                if not self._first_frame_event.is_set():
+                    self._first_frame_event.set()
+                    self.on_playback_started(created_at=time.time())
+                    if not await self._wait_for_resume(interruption_generation):
+                        continue
                 self._source_pushed_duration += frame.duration
                 if self._fade_out_ms > 0:
                     if self._fade_in_remaining > 0:
