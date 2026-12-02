@@ -462,3 +462,17 @@ async def test_connection_check_arriving_after_tool_only_reply(
     assert [m.text_content for m in _assistant_messages(agent)] == (
         ["네, 듣고 있어요."] if marked else []
     )
+
+
+@pytest.mark.parametrize("last_chunk", ["", "hello"])
+async def test_empty_transcript_chunk_does_not_start_output(last_chunk: str) -> None:
+    from livekit.agents.voice.generation import perform_text_forwarding
+
+    async def chunks():
+        yield ""
+        yield last_chunk
+
+    task, out = perform_text_forwarding(text_output=None, source=chunks())
+    await task
+    assert out.first_text_fut.done() == bool(last_chunk)
+    assert out.text == last_chunk

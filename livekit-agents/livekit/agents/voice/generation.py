@@ -566,10 +566,12 @@ async def _text_forwarding_task(
     # expression as the segment's lk.expression attribute) — see TranscriptMarkupStripper.
     try:
         async for delta in source:
+            if not delta:
+                continue
             out.text += delta
             if not out.first_text_fut.done():
                 out.first_text_fut.set_result(None)
-            if text_output is not None and delta:
+            if text_output is not None:
                 await text_output.capture_text(delta)
     finally:
         if isinstance(source, _ACloseable):
