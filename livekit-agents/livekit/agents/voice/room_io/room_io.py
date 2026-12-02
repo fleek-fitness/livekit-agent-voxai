@@ -145,6 +145,9 @@ class RoomIO:
                     if utils.is_given(output_audio_options.track_name)
                     else "roomio_audio"
                 ),
+                fade_out_ms=output_audio_options.fade_out_ms,
+                prebuffer_ms=output_audio_options.prebuffer_ms,
+                reprime_ms=output_audio_options.reprime_ms,
             )
 
         output_text_options = self._options.get_text_output_options()

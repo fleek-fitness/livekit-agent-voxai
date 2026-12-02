@@ -31,6 +31,10 @@ EXCLUDED_PLUGINS = [
     "rtzr",
 ]
 
+# The BitHuman SDK is packaged only for Python 3.11 through 3.13.
+if not (3, 11) <= sys.version_info[:2] < (3, 14):
+    EXCLUDED_PLUGINS.append("bithuman")
+
 # mypy records the full set of stub packages it wants here, one per line.
 _MISSING_STUBS = ".mypy_cache/missing_stubs"
 

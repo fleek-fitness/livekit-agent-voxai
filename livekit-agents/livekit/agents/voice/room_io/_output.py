@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
+from collections import deque
+from typing import NamedTuple
 
 from google.protobuf.json_format import MessageToDict
 
@@ -30,6 +33,14 @@ from .. import io
 from ..transcription import find_micro_track_id
 
 
+class PlaybackState(NamedTuple):
+    """Playhead of a room audio output, in seconds of source audio."""
+
+    position: float
+    run_offset: float
+    paused: bool
+
+
 class _ParticipantAudioOutput(io.AudioOutput):
     def __init__(
         self,
@@ -39,6 +50,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
         num_channels: int,
         track_publish_options: rtc.TrackPublishOptions,
         track_name: str = "roomio_audio",
+        fade_out_ms: int = 0,
+        prebuffer_ms: int = 0,
+        reprime_ms: int = 0,
     ) -> None:
         super().__init__(
             label="RoomIO",
@@ -56,12 +70,37 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
         self._audio_buf = utils.aio.Chan[rtc.AudioFrame]()
         self._audio_bstream = utils.audio.AudioByteStream(
-            sample_rate, num_channels, samples_per_channel=sample_rate // 20, progressive=True
+            sample_rate, num_channels, samples_per_channel=sample_rate // 20
         )
+        # Flush a partial frame before the output runs dry.
+        self._bstream_flush_timer: asyncio.TimerHandle | None = None
 
         self._flush_task: asyncio.Task[None] | None = None
         self._interrupted_event = asyncio.Event()
         self._forwarding_task: asyncio.Task[None] | None = None
+
+        # voxai: fade-stop support. 0 keeps the stock instant clear_queue
+        # behavior bit-for-bit. When >0, a rolling copy of the last captured
+        # audio lets us replay the *dropped* queue content as a short gain
+        # ramp instead of cutting mid-phoneme.
+        self._fade_out_ms = max(0, int(fade_out_ms))
+        self._fade_in_ms = 80
+        self._sample_rate_hz = sample_rate
+        self._num_channels = num_channels
+        self._fade_ring: deque[rtc.AudioFrame] = deque()
+        self._fade_ring_duration = 0.0
+        self._fade_in_remaining = 0  # samples left to ramp in after resume
+        self._fade_tail_active = False
+
+        # voxai: collect the start of each answer, then optionally collect again after a dry
+        # queue. A flush releases whatever is collected; clear_buffer drops it.
+        self._prebuffer_s = max(0, int(prebuffer_ms)) / 1000
+        self._prebuffer_max_wait_s = max(1.0, self._prebuffer_s * 3)
+        self._reprime_s = max(0, int(reprime_ms)) / 1000
+        self._reprime_max_wait_s = max(1.0, self._reprime_s * 3)
+        self._buffered_duration = 0.0  # audio sitting in _audio_buf, not yet forwarded
+        self._prebuffer_wakeup = asyncio.Event()
+        self._flush_requested = False
 
         self._pushed_duration: float = 0.0
         self._source_pushed_duration: float = 0.0
@@ -100,6 +139,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
         await self._publish_track()
 
     async def aclose(self) -> None:
+        if self._bstream_flush_timer:
+            self._bstream_flush_timer.cancel()
         if self._flush_task:
             await utils.aio.cancel_and_wait(self._flush_task)
         if self._forwarding_task:
@@ -119,16 +160,20 @@ class _ParticipantAudioOutput(io.AudioOutput):
         for f in self._audio_bstream.push(frame.data):
             self._audio_buf.send_nowait(f)
             self._pushed_duration += f.duration
+            self._buffered_duration += f.duration
+        self._arm_bstream_flush()
+        self._prebuffer_wakeup.set()
 
     def flush(self) -> None:
         super().flush()
-
-        for f in self._audio_bstream.flush():
-            self._audio_buf.send_nowait(f)
-            self._pushed_duration += f.duration
+        self._flush_bstream(force=True)
 
         if not self._pushed_duration:
             return
+
+        # the answer is complete: release whatever the prebuffer is holding
+        self._flush_requested = True
+        self._prebuffer_wakeup.set()
 
         if self._flush_task and not self._flush_task.done():
             # shouldn't happen if only one active speech handle at a time
@@ -138,6 +183,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._flush_task = asyncio.create_task(self._wait_for_playout())
 
     def clear_buffer(self) -> None:
+        if self._bstream_flush_timer:
+            self._bstream_flush_timer.cancel()
+            self._bstream_flush_timer = None
         self._audio_bstream.clear()
 
         if not self._pushed_duration:
@@ -149,15 +197,62 @@ class _ParticipantAudioOutput(io.AudioOutput):
             ended_at=time.time(),
         )
         self._interrupted_event.set()
+        self._prebuffer_wakeup.set()  # a held prebuffer is dropped, not played
+
+    def playback_state(self) -> PlaybackState:
+        """Public read of the playhead for consumers that pace work against playback.
+
+        ``position`` is the seconds of source audio played so far (what ``playback_progressed``
+        will report once the run ends), ``run_offset`` is where the open run started, and
+        ``paused`` is true while playback is held. Safe to call at any time and cheap.
+        """
+        return PlaybackState(
+            position=max(0.0, self._source_pushed_duration - self._audio_source.queued_duration),
+            run_offset=self._run_offset,
+            paused=not self._playback_enabled.is_set(),
+        )
 
     def pause(self) -> None:
         super().pause()
         self._playback_enabled.clear()
+        if self._bstream_flush_timer:
+            self._bstream_flush_timer.cancel()
+            self._bstream_flush_timer = None
+        self._prebuffer_wakeup.set()
         # self._audio_source.clear_queue()
 
     def resume(self) -> None:
         super().resume()
         self._playback_enabled.set()
+        self._arm_bstream_flush()
+        self._prebuffer_wakeup.set()
+
+    def _arm_bstream_flush(self, *, margin: float = 0.02) -> None:
+        if self._bstream_flush_timer:
+            self._bstream_flush_timer.cancel()
+            self._bstream_flush_timer = None
+        if not self._playback_enabled.is_set():
+            return
+        queued = (
+            self._audio_source.queued_duration
+            + self._pushed_duration
+            - self._source_pushed_duration
+        )
+        self._bstream_flush_timer = asyncio.get_running_loop().call_later(
+            max(queued - margin, 0.0), self._flush_bstream
+        )
+
+    def _flush_bstream(self, *, force: bool = False) -> None:
+        if self._bstream_flush_timer:
+            self._bstream_flush_timer.cancel()
+            self._bstream_flush_timer = None
+        if not force and not self._pushed_duration and self._audio_bstream.buffered_duration < 0.02:
+            return
+        for frame in self._audio_bstream.flush():
+            self._audio_buf.send_nowait(frame)
+            self._pushed_duration += frame.duration
+            self._buffered_duration += frame.duration
+        self._prebuffer_wakeup.set()
 
     def _report_run(
         self, *, offset: float, ended_at: float, resumes_at: float | None = None
@@ -211,13 +306,20 @@ class _ParticipantAudioOutput(io.AudioOutput):
             queued_duration = self._audio_source.queued_duration
             while not self._audio_buf.empty():
                 self._audio_buf.recv_nowait()
+            self._buffered_duration = 0.0
 
             pushed_duration = max(pushed_duration - queued_duration, 0)
+            fade_duration = 0.0
+            if self._fade_out_ms > 0:
+                fade_duration = await self._play_fade_tail()
+                pushed_duration += fade_duration
+            else:
+                self._audio_source.clear_queue()
             # the playhead stops where the cleared queue begins
             self._report_run(
-                offset=self._source_pushed_duration - queued_duration, ended_at=time.time()
+                offset=self._source_pushed_duration - queued_duration + fade_duration,
+                ended_at=time.time(),
             )
-            self._audio_source.clear_queue()
             wait_for_playout.cancel()
         else:
             wait_for_interruption.cancel()
@@ -226,6 +328,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
         self._run_offset = 0.0
 
+        self._flush_requested = False
         self._pushed_duration = 0
         self._source_pushed_duration = 0
         self._source_discarded_duration = 0
@@ -233,25 +336,157 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._first_frame_event.clear()
         self.on_playback_finished(playback_position=pushed_duration, interrupted=interrupted)
 
+    def _fade_ring_push(self, frame: rtc.AudioFrame) -> None:
+        """Keep a rolling copy of recently captured audio (~2x fade window)."""
+        self._fade_ring.append(frame)
+        self._fade_ring_duration += frame.duration
+        max_duration = self._fade_out_ms / 1000 * 2 + 0.25
+        while self._fade_ring and self._fade_ring_duration > max_duration:
+            self._fade_ring_duration -= self._fade_ring.popleft().duration
+
+    def _apply_fade_in(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
+        data = bytearray(frame.data)
+        samples = memoryview(data).cast("h")
+        total = int(self._fade_in_ms / 1000 * self._sample_rate_hz)
+        done = total - self._fade_in_remaining
+        n = min(len(samples) // self._num_channels, self._fade_in_remaining)
+        for i in range(n):
+            gain = 0.5 * (1 - math.cos(math.pi * (done + i) / total))
+            for ch in range(self._num_channels):
+                idx = i * self._num_channels + ch
+                samples[idx] = int(samples[idx] * gain)
+        self._fade_in_remaining -= n
+        return rtc.AudioFrame(
+            data=bytes(data),
+            sample_rate=frame.sample_rate,
+            num_channels=frame.num_channels,
+            samples_per_channel=frame.samples_per_channel,
+        )
+
+    async def _play_fade_tail(self) -> float:
+        """Replace the instant clear_queue with a short gain-ramped tail.
+
+        Clears the source queue immediately (same reactivity as stock), then
+        replays the first ``fade_out_ms`` of the *dropped* content from the
+        rolling ring copy with a cosine ramp to zero. Returns the tail
+        duration in seconds (audio actually heard).
+        """
+        if self._fade_tail_active:
+            # concurrent fade (e.g. hard interrupt landing mid pause-fade):
+            # drop whatever is left instead of fading the fade
+            self._audio_source.clear_queue()
+            return 0.0
+
+        queued = self._audio_source.queued_duration
+        self._audio_source.clear_queue()
+        if queued <= 0 or not self._fade_ring:
+            return 0.0
+        self._fade_tail_active = True
+
+        # the dropped content = last `queued` seconds of what we captured
+        dropped: list[rtc.AudioFrame] = []
+        acc = 0.0
+        for f in reversed(self._fade_ring):
+            dropped.append(f)
+            acc += f.duration
+            if acc >= queued:
+                break
+        dropped.reverse()
+
+        samples = bytearray()
+        skip = max(0.0, acc - queued)  # partial leading frame alignment
+        skip_samples = int(skip * self._sample_rate_hz) * self._num_channels * 2
+        for f in dropped:
+            samples.extend(f.data)
+        samples = samples[skip_samples:]
+
+        fade_samples = int(self._fade_out_ms / 1000 * self._sample_rate_hz)
+        view = memoryview(samples).cast("h")
+        n = min(len(view) // self._num_channels, fade_samples)
+        if n <= 0:
+            self._fade_tail_active = False
+            return 0.0
+        for i in range(n):
+            gain = 0.5 * (1 + math.cos(math.pi * i / n))
+            for ch in range(self._num_channels):
+                idx = i * self._num_channels + ch
+                view[idx] = int(view[idx] * gain)
+
+        tail = rtc.AudioFrame(
+            data=bytes(samples[: n * self._num_channels * 2]),
+            sample_rate=self._sample_rate_hz,
+            num_channels=self._num_channels,
+            samples_per_channel=n,
+        )
+        try:
+            await self._audio_source.capture_frame(tail)
+            await self._audio_source.wait_for_playout()
+        except Exception:
+            logger.debug("fade tail capture failed", exc_info=True)
+            return 0.0
+        finally:
+            self._fade_tail_active = False
+        return n / self._sample_rate_hz
+
+    async def _wait_for_prebuffer(
+        self, held_duration: float, *, target_s: float, max_wait_s: float
+    ) -> None:
+        """Hold playback until the requested audio length has arrived.
+
+        `held_duration` is the frame already taken off the channel. Returns on flush (short
+        answers), interruption, enough audio, or after a bounded wait so a stalled provider
+        cannot hold the output forever. While paused nothing is played: the wait (and its
+        time limit) resumes after resume(), and the amount held is judged again then.
+        """
+        deadline = time.monotonic() + max_wait_s
+        while True:
+            if self._flush_requested or self._interrupted_event.is_set():
+                return
+            if not self._playback_enabled.is_set():
+                # paused: wait for resume/flush/clear, then judge again with a fresh limit
+                self._prebuffer_wakeup.clear()
+                await self._prebuffer_wakeup.wait()
+                deadline = time.monotonic() + max_wait_s
+                continue
+            if held_duration + self._buffered_duration >= target_s:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._prebuffer_wakeup.clear()
+            try:
+                await asyncio.wait_for(self._prebuffer_wakeup.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return
+
     async def _forward_audio(self) -> None:
         async for frame in self._audio_buf:
             interruption_generation = self._interruption_generation
             self._forwarding_idle.clear()
+            self._buffered_duration = max(self._buffered_duration - frame.duration, 0.0)
             try:
                 if not self._playback_enabled.is_set():
                     queued = self._audio_source.queued_duration
-                    self._source_discarded_duration += queued
+                    fade_duration = 0.0
+                    if self._fade_out_ms > 0:
+                        fade_duration = await self._play_fade_tail()
+                    else:
+                        self._audio_source.clear_queue()
+                    self._source_discarded_duration += max(queued - fade_duration, 0)
                     # the dropped queue never plays, so the next run resumes past it
                     self._report_run(
-                        offset=self._source_pushed_duration - queued,
+                        offset=self._source_pushed_duration - queued + fade_duration,
                         ended_at=time.time(),
                         resumes_at=self._source_pushed_duration,
                     )
-                    self._audio_source.clear_queue()
                     await self._playback_enabled.wait()
                     # drop a paused frame when its original segment was interrupted.
                     if interruption_generation != self._interruption_generation:
                         continue
+                    if self._fade_out_ms > 0:
+                        self._fade_in_remaining = int(
+                            self._fade_in_ms / 1000 * self._sample_rate_hz
+                        )
                     # TODO(long): ignore frames from previous syllable
 
                 if self._interrupted_event.is_set() or self._pushed_duration == 0:
@@ -261,6 +496,48 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     # ignore frames if interrupted
                     continue
 
+                if self._audio_source.queued_duration <= 0:
+                    # Keep the initial answer prebuffer; a dry mid-answer uses its own threshold.
+                    is_reprime = self._first_frame_event.is_set()
+                    target_s = self._reprime_s if is_reprime else self._prebuffer_s
+                    if target_s > 0 or is_reprime:
+                        _wait_started = time.monotonic()
+                        if target_s > 0:
+                            await self._wait_for_prebuffer(
+                                frame.duration,
+                                target_s=target_s,
+                                max_wait_s=(
+                                    self._reprime_max_wait_s
+                                    if is_reprime
+                                    else self._prebuffer_max_wait_s
+                                ),
+                            )
+                        logger.info(
+                            "playout_prebuffer_wait waited_ms=%d since_dry_ms=%d",
+                            int((time.monotonic() - _wait_started) * 1000),
+                            int(max(time.time() - self._dry_at, 0.0) * 1000)
+                            if self._dry_at
+                            else -1,
+                        )
+                    if interruption_generation != self._interruption_generation:
+                        continue
+                    if self._interrupted_event.is_set() or self._pushed_duration == 0:
+                        if self._interrupted_event.is_set() and self._flush_task:
+                            await self._flush_task
+                        continue
+                    if not self._playback_enabled.is_set():
+                        # released by a flush while paused: the queue is empty, so just wait
+                        await self._playback_enabled.wait()
+                        # clear_buffer() sets the interrupt flag at once; the generation only
+                        # moves later, in the playout task, so check both
+                        if (
+                            interruption_generation != self._interruption_generation
+                            or self._interrupted_event.is_set()
+                        ):
+                            if self._interrupted_event.is_set() and self._flush_task:
+                                await self._flush_task
+                            continue
+
                 if not self._first_frame_event.is_set():
                     self._first_frame_event.set()
                     self.on_playback_started(created_at=time.time())
@@ -269,8 +546,13 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     self._report_run(offset=self._source_pushed_duration, ended_at=self._dry_at)
 
                 self._source_pushed_duration += frame.duration
+                if self._fade_out_ms > 0:
+                    if self._fade_in_remaining > 0:
+                        frame = self._apply_fade_in(frame)
+                    self._fade_ring_push(frame)
+                dry_at = time.time() + self._audio_source.queued_duration + frame.duration
                 await self._audio_source.capture_frame(frame)
-                self._dry_at = time.time() + self._audio_source.queued_duration
+                self._dry_at = dry_at
             finally:
                 self._forwarding_idle.set()
 
