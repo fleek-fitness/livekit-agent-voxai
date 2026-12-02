@@ -194,7 +194,7 @@ class AudioOutput(
             next_in_chain.on("playback_progressed", self._forward_next_playback_progressed)
 
     def on_playback_buffering(self, buffering: bool) -> None:
-        """Report a mid-segment refill that suspends audible playout."""
+        """Report a buffer hold that suspends audible playout."""
         self.emit("playback_buffering", buffering)
 
     def _forward_next_playback_finished(self, ev: PlaybackFinishedEvent) -> None:
