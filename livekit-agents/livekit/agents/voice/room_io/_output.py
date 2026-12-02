@@ -528,6 +528,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                                 continue
                         else:
                             self._audio_source.clear_queue()
+                        if self._reprime_s > 0:
+                            self._watch_source_drain()
                         self._source_discarded_duration += max(queued - fade_duration, 0)
                         # the dropped queue never plays, so the next run resumes past it
                         self._report_run(
@@ -619,6 +621,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     self._fade_ring_push(frame)
                 dry_at = time.time() + self._audio_source.queued_duration + frame.duration
                 await self._audio_source.capture_frame(frame)
+                if interruption_generation != self._interruption_generation:
+                    continue
                 self._dry_at = dry_at
                 if self._reprime_s > 0:
                     self._set_refilling(False)

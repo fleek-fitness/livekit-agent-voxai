@@ -378,3 +378,24 @@ async def test_clear_partial_frame_rotates_transcript_once(monkeypatch) -> None:
         await sync.barrier()
     finally:
         await sync.aclose()
+
+
+async def test_resume_after_pause_keeps_clock_stopped_until_audio_returns(monkeypatch) -> None:
+    out, source = _make(monkeypatch, reprime_ms=100)
+    states = []
+    out.on("playback_buffering", states.append)
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await out.capture_frame(_frame(200))
+        await _settle()
+        out.pause()
+        await _settle()
+        assert source.queued_duration == 0
+        out.resume()
+        assert states == [True]
+        await out.capture_frame(_frame(100))
+        await _settle()
+        assert states == [True, False]
+        out.flush()
+    finally:
+        await _stop(out, task)
