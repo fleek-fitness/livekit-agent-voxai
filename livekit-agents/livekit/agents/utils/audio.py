@@ -172,6 +172,10 @@ class AudioByteStream:
     write = push  # Alias for the push method.
 
     @property
+    def buffered_samples_per_channel(self) -> int:
+        return len(self._buf) // self._bytes_per_sample
+
+    @property
     def buffered_duration(self) -> float:
         """Seconds of audio waiting for the next frame."""
         return len(self._buf) / self._bytes_per_sample / self._sample_rate

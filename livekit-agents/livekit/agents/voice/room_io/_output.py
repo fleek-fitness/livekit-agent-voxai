@@ -98,7 +98,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._prebuffer_max_wait_s = max(1.0, self._prebuffer_s * 3)
         self._reprime_s = max(0, int(reprime_ms)) / 1000
         self._reprime_max_wait_s = max(1.0, self._reprime_s * 3)
-        self._buffered_duration = 0.0  # audio sitting in _audio_buf, not yet forwarded
+        self._buffered_samples = 0  # audio sitting in _audio_buf, not yet forwarded
         self._prebuffer_wakeup = asyncio.Event()
         self._flush_requested = False
 
@@ -160,7 +160,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         for f in self._audio_bstream.push(frame.data):
             self._audio_buf.send_nowait(f)
             self._pushed_duration += f.duration
-            self._buffered_duration += f.duration
+            self._buffered_samples += f.samples_per_channel
         self._arm_bstream_flush()
         self._prebuffer_wakeup.set()
 
@@ -246,12 +246,17 @@ class _ParticipantAudioOutput(io.AudioOutput):
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
             self._bstream_flush_timer = None
-        if not force and not self._pushed_duration and self._audio_bstream.buffered_duration < 0.02:
+        if (
+            not force
+            and not self._pushed_duration
+            and self._audio_bstream.buffered_duration < 0.02
+            and self._prebuffer_s == 0
+        ):
             return
         for frame in self._audio_bstream.flush():
             self._audio_buf.send_nowait(frame)
             self._pushed_duration += frame.duration
-            self._buffered_duration += frame.duration
+            self._buffered_samples += frame.samples_per_channel
         self._prebuffer_wakeup.set()
 
     def _report_run(
@@ -306,7 +311,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
             queued_duration = self._audio_source.queued_duration
             while not self._audio_buf.empty():
                 self._audio_buf.recv_nowait()
-            self._buffered_duration = 0.0
+            self._buffered_samples = 0
 
             pushed_duration = max(pushed_duration - queued_duration, 0)
             fade_duration = 0.0
@@ -429,15 +434,16 @@ class _ParticipantAudioOutput(io.AudioOutput):
         return n / self._sample_rate_hz
 
     async def _wait_for_prebuffer(
-        self, held_duration: float, *, target_s: float, max_wait_s: float
+        self, held_samples: int, *, target_s: float, max_wait_s: float
     ) -> None:
         """Hold playback until the requested audio length has arrived.
 
-        `held_duration` is the frame already taken off the channel. Returns on flush (short
+        `held_samples` counts the samples per channel in the frame already taken off the channel. Returns on flush (short
         answers), interruption, enough audio, or after a bounded wait so a stalled provider
         cannot hold the output forever. While paused nothing is played: the wait (and its
         time limit) resumes after resume(), and the amount held is judged again then.
         """
+        target_samples = round(target_s * self._sample_rate_hz)
         deadline = time.monotonic() + max_wait_s
         while True:
             if self._flush_requested or self._interrupted_event.is_set():
@@ -448,7 +454,11 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 await self._prebuffer_wakeup.wait()
                 deadline = time.monotonic() + max_wait_s
                 continue
-            if held_duration + self._buffered_duration >= target_s:
+            queued_samples = held_samples + self._buffered_samples
+            if queued_samples >= target_samples:
+                return
+            if queued_samples + self._audio_bstream.buffered_samples_per_channel >= target_samples:
+                self._flush_bstream(force=True)
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -463,7 +473,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         async for frame in self._audio_buf:
             interruption_generation = self._interruption_generation
             self._forwarding_idle.clear()
-            self._buffered_duration = max(self._buffered_duration - frame.duration, 0.0)
+            self._buffered_samples -= frame.samples_per_channel
             try:
                 if not self._playback_enabled.is_set():
                     queued = self._audio_source.queued_duration
@@ -504,7 +514,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         _wait_started = time.monotonic()
                         if target_s > 0:
                             await self._wait_for_prebuffer(
-                                frame.duration,
+                                frame.samples_per_channel,
                                 target_s=target_s,
                                 max_wait_s=(
                                     self._reprime_max_wait_s
