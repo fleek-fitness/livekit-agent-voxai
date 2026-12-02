@@ -221,7 +221,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
         if not self._playback_enabled.is_set():
             return
         self._playback_enabled.clear()
-        if self._audio_source.queued_duration > 0:
+        if not self._flush_requested and self._audio_source.queued_duration > 0:
+            # A flushed segment may already be draining its last submitted frame.
             # Wake even when the byte stream is still assembling the next frame.
             self._audio_buf.send_nowait(None)
         if self._bstream_flush_timer:
