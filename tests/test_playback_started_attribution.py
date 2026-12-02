@@ -168,6 +168,27 @@ async def test_stale_event_before_own_capture_is_ignored() -> None:
     out.first_frame_fut.cancel()
 
 
+async def test_completed_playout_without_start_event_marks_output() -> None:
+    speech = SpeechHandle.create()
+
+    async def frames() -> AsyncIterable[rtc.AudioFrame]:
+        yield _make_frame()
+
+    out = await forward_generation(
+        speech_handle=speech,
+        audio_output=_NoStartNotifyOutput(),
+        text_output=None,
+        audio_source=frames(),
+        text_source=None,
+        on_first_frame=lambda *_: None,
+        reconcile_playout_pause=lambda: None,
+    )
+    assert out.playback_position > 0
+    assert speech._output_started
+    assert out.audio_out is not None
+    out.audio_out.first_frame_fut.cancel()
+
+
 async def test_interrupted_commit_uses_position_evidence_without_started_event() -> None:
     # A remote avatar can report playback progress before its start RPC arrives.
     audio_output = _NoStartNotifyOutput()

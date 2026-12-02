@@ -17,12 +17,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from livekit.agents import Agent
+from livekit.agents import Agent, function_tool, llm
+from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.agent_activity import (
     DELAYED_INTERRUPTION_CONSUMED_EXTRA_KEY,
     AgentActivity,
 )
-from livekit.agents.voice.events import ConversationItemAddedEvent
+from livekit.agents.voice.events import ConversationItemAddedEvent, RunContext
 
 from .fake_session import FakeActions, create_session, run_session
 
@@ -256,7 +257,9 @@ async def test_ignore_word_during_agent_speech_does_not_interrupt() -> None:
 
 def _stub_activity(**overrides: Any) -> AgentActivity:
     """An activity in the post-condition state of that timeline (predicate inputs only)."""
-    finished_speech = SimpleNamespace(done=lambda: True, interrupted=False)
+    finished_speech = SimpleNamespace(
+        done=lambda: True, interrupted=False, _is_silent_tool_turn=lambda: False
+    )
     activity = object.__new__(AgentActivity)
     state: dict[str, Any] = {
         "_agent": SimpleNamespace(delayed_ack_answer_allowed=lambda: True),
@@ -313,6 +316,51 @@ def test_predicate_false(name: str) -> None:
     assert _stub_activity(**_NEGATIVE_CASES[name])._delayed_ack_is_answer(_info()) is False
 
 
+@pytest.mark.parametrize(
+    ("case", "answered"),
+    [
+        ("silent", True),
+        ("unmarked", False),
+        ("spoken", False),
+        ("mixed", False),
+        ("refused", False),
+        ("followup", False),
+        ("error", False),
+        ("interrupted", False),
+        ("pending", False),
+        ("no_vad", False),
+        ("vetoed", False),
+        ("different_call", False),
+    ],
+)
+async def test_ack_overlapping_a_completed_silent_tool_turn(case: str, answered: bool) -> None:
+    speech = SpeechHandle.create()
+    call = llm.FunctionCall(call_id="call-1", name="yield_tool", arguments="{}")
+    output = llm.FunctionCallOutput(
+        call_id="other" if case == "different_call" else call.call_id,
+        output="refused" if case == "refused" else "",
+        is_error=case == "error",
+        reply_required=case == "followup",
+    )
+    if case != "unmarked":
+        speech._silent_tool_call_id = call.call_id
+    speech._item_added([call, output])
+    if case == "mixed":
+        speech._item_added([llm.FunctionCall(call_id="call-2", name="lookup", arguments="{}")])
+    if case == "interrupted":
+        speech.interrupt()
+    speech._output_started = case == "spoken"
+    speech._mark_done()
+    activity = _stub_activity(
+        _delayed_interruption_speech=speech,
+        _last_finished_speech=(speech, 100.0),
+        _last_user_speech_end_time=None if case == "no_vad" else 100.1,
+        _background_speeches={object()} if case == "pending" else set(),
+        _agent=SimpleNamespace(delayed_ack_answer_allowed=lambda: case != "vetoed"),
+    )
+    assert activity._delayed_ack_is_answer(_info("여보세요?")) is answered
+
+
 @pytest.mark.parametrize("transcript", ["", "   ", "...", "?"])
 def test_predicate_false_for_empty_transcript(transcript: str) -> None:
     assert _stub_activity()._delayed_ack_is_answer(_info(transcript)) is False
@@ -367,3 +415,64 @@ def test_stt_only_end_of_speech_is_not_user_audio_timing() -> None:
     activity._last_user_speech_end_time = 123.0
     activity.on_end_of_speech(None)
     assert activity._last_user_speech_end_time == 123.0
+
+
+@pytest.mark.parametrize("marked", [False, True])
+async def test_connection_check_arriving_after_tool_only_reply(
+    marked: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    class YieldingAgent(_Agent):
+        @function_tool()
+        async def yield_turn(self, ctx: RunContext) -> None:
+            if marked:
+                ctx.mark_silent_turn()
+
+    # User audio overlaps the model's first generation; its final arrives after
+    # the tool-only turn completes. Both runs differ only in the tool's opt-in.
+    actions = FakeActions()
+    actions.add_user_speech(0.3, 1.0, "응, 그.")
+    actions.add_llm(
+        "",
+        duration=3.0,
+        tool_calls=[llm.FunctionToolCall(name="yield_turn", arguments="{}", call_id="yield-1")],
+    )
+    actions.add_user_speech(2.5, 3.2, "여보세요?", stt_delay=2.8)
+    actions.add_llm("네, 듣고 있어요.")
+    actions.add_tts(0.5)
+    session = create_session(
+        actions,
+        extra_kwargs={"interruption_ignore_words": ["여보세요"]},
+        turn_handling={"interruption": {"min_words": 1}, "endpointing": {"max_delay": 6.0}},
+    )
+    agent = YieldingAgent(allow_delayed_ack=True)
+    caplog.set_level(logging.INFO, logger="livekit.agents")
+    await run_session(session, agent, drain_delay=0.3, until=lambda: bool(_decisions(caplog)))
+    (decision,) = _decisions(caplog)
+    assert decision.decision is marked
+    assert decision.reasons == [
+        "answer_after_silent_tool_turn" if marked else "user_audio_ended_with_agent"
+    ]
+    checks = [
+        item
+        for item in agent.chat_ctx.items
+        if isinstance(item, llm.ChatMessage) and item.text_content == "여보세요?"
+    ]
+    assert len(checks) == 1
+    assert bool(checks[0].extra.get(DELAYED_INTERRUPTION_CONSUMED_EXTRA_KEY)) is not marked
+    assert [m.text_content for m in _assistant_messages(agent)] == (
+        ["네, 듣고 있어요."] if marked else []
+    )
+
+
+@pytest.mark.parametrize("last_chunk", ["", "hello"])
+async def test_empty_transcript_chunk_does_not_start_output(last_chunk: str) -> None:
+    from livekit.agents.voice.generation import perform_text_forwarding
+
+    async def chunks():
+        yield ""
+        yield last_chunk
+
+    task, out = perform_text_forwarding(text_output=None, source=chunks())
+    await task
+    assert out.first_text_fut.done() == bool(last_chunk)
+    assert out.text == last_chunk

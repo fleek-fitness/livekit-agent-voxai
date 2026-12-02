@@ -566,10 +566,12 @@ async def _text_forwarding_task(
     # expression as the segment's lk.expression attribute) — see TranscriptMarkupStripper.
     try:
         async for delta in source:
+            if not delta:
+                continue
             out.text += delta
             if not out.first_text_fut.done():
                 out.first_text_fut.set_result(None)
-            if text_output is not None and delta:
+            if text_output is not None:
                 await text_output.capture_text(delta)
     finally:
         if isinstance(source, _ACloseable):
@@ -792,6 +794,14 @@ async def forward_generation(
             out.played = "full"
         return out
     finally:
+        if (
+            out.playback_position > 0
+            and out.audio_out is not None
+            and audio_output is not None
+            and audio_output.captured_playout_segments > out.audio_out.captured_segments_before
+        ):
+            # Some sinks only report a position at the end of playout.
+            speech_handle._output_started = True
         await utils.aio.cancel_and_wait(*forward_tasks)
 
 
