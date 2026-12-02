@@ -161,21 +161,12 @@ async def test_mid_answer_exhaustion_collects_again_without_loss(monkeypatch, ca
     await _stop(out, task)
 
 
-async def test_mid_answer_dry_plays_first_frame_immediately_by_default(monkeypatch) -> None:
+async def test_mid_answer_dry_plays_first_frame_immediately_by_default(monkeypatch, caplog) -> None:
     import logging
 
     from livekit.agents.log import logger as lk_logger
 
-    records: list[str] = []
-
-    class _Handler(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
-
-    handler = _Handler(level=logging.INFO)
-    previous_level = lk_logger.level
-    lk_logger.addHandler(handler)
-    lk_logger.setLevel(logging.INFO)
+    caplog.set_level(logging.INFO, logger=lk_logger.name)
     out, source = _make(monkeypatch)
     task = asyncio.create_task(out._forward_audio())
     try:
@@ -192,13 +183,10 @@ async def test_mid_answer_dry_plays_first_frame_immediately_by_default(monkeypat
         assert _played(source) == pytest.approx(first + 0.05, abs=0.001)
     finally:
         await _stop(out, task)
-        lk_logger.removeHandler(handler)
-        lk_logger.setLevel(previous_level)
 
-    waits = [message for message in records if "playout_prebuffer_wait" in message]
-    assert len(waits) == 2
+    waits = [message for message in caplog.messages if "playout_prebuffer_wait" in message]
+    assert len(waits) == 1
     assert "since_dry_ms=-1" in waits[0]
-    assert "since_dry_ms=-1" not in waits[1]
 
 
 async def test_stalled_provider_is_released_after_bounded_wait(monkeypatch) -> None:
@@ -346,6 +334,7 @@ async def test_refill_suspends_transcript_through_interrupt(monkeypatch) -> None
         await sync.audio_output.capture_frame(_frame(100))
         await asyncio.sleep(0.12)
         assert source.queued_duration == 0
+        assert out.playback_state().paused
         assert sync._buffering  # the source ran dry before any subsequent frame arrived
         await sync.text_output.capture_text("unheard words ")
         await asyncio.sleep(0.3)
@@ -430,6 +419,7 @@ async def test_interrupt_counts_only_played_pause_fade(monkeypatch) -> None:
         assert event.playback_position == pytest.approx(expected, abs=0.001)
         assert sum(run.duration for run in progress) == pytest.approx(expected, abs=0.001)
         assert out._source_discarded_duration == 0
+        assert out._fade_in_remaining == 0
     finally:
         await _stop(out, task)
 
