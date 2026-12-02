@@ -451,3 +451,23 @@ async def test_refill_clock_resumes_before_capture_returns(monkeypatch) -> None:
     finally:
         released.set()
         await _stop(out, task)
+
+
+async def test_partial_clear_then_capture_through_proxy_waits_for_new_playout(monkeypatch) -> None:
+    from livekit.agents.voice.io import _AudioSinkProxy
+
+    out, _ = _make(monkeypatch, prebuffer_ms=0)
+    proxy = _AudioSinkProxy(out)
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await proxy.capture_frame(_frame(10))
+        proxy.clear_buffer()
+        first = await proxy.wait_for_playout()
+        assert first.interrupted and first.playback_position == 0
+        await proxy.capture_frame(_frame(50))
+        proxy.flush()
+        second = await asyncio.wait_for(proxy.wait_for_playout(), timeout=1)
+        assert not second.interrupted
+        assert second.playback_position == pytest.approx(0.05)
+    finally:
+        await _stop(out, task)
