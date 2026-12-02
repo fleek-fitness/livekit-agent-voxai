@@ -94,12 +94,11 @@ async def test_off_forwards_immediately(monkeypatch) -> None:
 async def test_burst_starts_without_waiting(monkeypatch) -> None:
     out, source = _make(monkeypatch)
     task = asyncio.create_task(out._forward_audio())
-    t0 = time.monotonic()
+    out._prebuffer_max_wait_s = 3600
     for _ in range(4):  # 200ms arrives at once
         await out.capture_frame(_frame())
     await _settle()
     assert source.captured
-    assert source.captured[0][0] - t0 < 0.05
     await _stop(out, task)
 
 
@@ -124,10 +123,10 @@ async def test_short_answer_flush_is_prompt_and_complete(monkeypatch) -> None:
     await out.capture_frame(_frame(30))
     await _settle()
     assert source.captured == []
-    t0 = time.monotonic()
+    out._prebuffer_max_wait_s = 3600
     out.flush()
     await _settle()
-    assert source.captured and source.captured[0][0] - t0 < 0.05
+    assert source.captured
     assert _played(source) == pytest.approx(0.03, abs=0.001)
     await _stop(out, task)
 
@@ -318,3 +317,18 @@ async def test_exact_target_starts_without_more_input(monkeypatch, target_ms, re
         assert len(source.captured) > before
     finally:
         await _stop(out, task)
+
+
+async def test_clear_partial_first_frame_finishes_segment_once(monkeypatch) -> None:
+    out, source = _make(monkeypatch)
+    finished = []
+    out.on("playback_finished", finished.append)
+    await out.capture_frame(_frame(20))
+    out.clear_buffer()
+    out.clear_buffer()
+    out.flush()
+    event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+    assert finished == [event]
+    assert event.interrupted and event.playback_position == 0
+    assert not source.captured
+    await out.aclose()
