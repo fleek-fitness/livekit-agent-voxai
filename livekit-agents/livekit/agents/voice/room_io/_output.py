@@ -189,6 +189,10 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._audio_bstream.clear()
 
         if not self._pushed_duration:
+            # capture_frame registered a segment even if only a partial frame arrived.
+            if self._pending_playback_count:
+                super().flush()
+                self.on_playback_finished(playback_position=0.0, interrupted=True)
             return
 
         # a detaching sink never reaches the playout wait, so the playhead is reported here
