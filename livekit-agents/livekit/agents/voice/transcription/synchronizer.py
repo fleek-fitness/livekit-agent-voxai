@@ -692,10 +692,9 @@ class _SyncedAudioOutput(io.AudioOutput):
 
         if not self._pushed_duration:
             # A synchronous clear may already have closed this segment.
-            if self._clear_finished_segment:
-                self._clear_finished_segment = False
-            else:
+            if not self._clear_finished_segment or self._synchronizer._impl.text_input_ended:
                 self._synchronizer.rotate_segment()
+            self._clear_finished_segment = False
             return
 
         self._synchronizer._impl.end_audio_input()

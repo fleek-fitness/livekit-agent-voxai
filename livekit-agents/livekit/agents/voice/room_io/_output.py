@@ -439,7 +439,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
             samples_per_channel=frame.samples_per_channel,
         )
 
-    async def _play_fade_tail(self, *, paused: bool = False) -> float:
+    async def _play_fade_tail(self, *, paused: bool = False, queued: float | None = None) -> float:
         """Replace the instant clear_queue with a short gain-ramped tail.
 
         Clears the source queue immediately (same reactivity as stock), then
@@ -453,7 +453,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
             self._audio_source.clear_queue()
             return 0.0
 
-        queued = self._audio_source.queued_duration
+        if queued is None:
+            queued = self._audio_source.queued_duration
         if paused:
             self._source_discarded_duration += queued
         self._audio_source.clear_queue()
@@ -480,7 +481,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
         fade_samples = int(self._fade_out_ms / 1000 * self._sample_rate_hz)
         view = memoryview(samples).cast("h")
-        n = min(len(view) // self._num_channels, fade_samples)
+        n = min(len(view) // self._num_channels, fade_samples, round(queued * self._sample_rate_hz))
         if n <= 0:
             self._fade_tail_active = False
             return 0.0
@@ -571,7 +572,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     if queued > 0 or self._dry_at is not None:
                         fade_duration = 0.0
                         if self._fade_out_ms > 0:
-                            fade_duration = await self._play_fade_tail(paused=True)
+                            fade_duration = await self._play_fade_tail(paused=True, queued=queued)
                             if (
                                 interruption_generation != self._interruption_generation
                                 or self._interrupted_event.is_set()
@@ -581,7 +582,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         else:
                             self._source_discarded_duration += queued
                             self._audio_source.clear_queue()
-                        if queued > fade_duration:
+                        if round(queued * self._sample_rate_hz) > round(
+                            fade_duration * self._sample_rate_hz
+                        ):
                             self._tail_discarded = True
                         if self._reprime_s > 0:
                             self._watch_source_drain()
