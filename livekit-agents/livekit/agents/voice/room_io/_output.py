@@ -216,11 +216,22 @@ class _ParticipantAudioOutput(io.AudioOutput):
             self._bstream_flush_timer = None
         self._audio_bstream.clear()
 
-        if not self._pushed_duration:
-            # capture_frame registered a segment even if only a partial frame arrived.
-            if self._pending_playback_count:
-                super().flush()
-                self.on_playback_finished(playback_position=0.0, interrupted=True)
+        if not self._pending_playback_count:
+            return
+        if not self._source_pushed_duration and not (
+            self._flush_task and not self._flush_task.done()
+        ):
+            # No frame reached the source. Drop byte-stream, queued and held input
+            # together, even if the caller starts another segment without flushing.
+            self._interruption_generation += 1
+            while not self._audio_buf.empty():
+                self._audio_buf.recv_nowait()
+            self._pushed_duration = 0
+            self._buffered_samples = 0
+            self._prebuffer_wakeup.set()
+            super().flush()
+            self.on_playback_finished(playback_position=0.0, interrupted=True)
+            self._set_refilling(False)
             return
 
         # a detaching sink never reaches the playout wait, so the playhead is reported here
@@ -509,7 +520,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
         loop = asyncio.get_running_loop()
         target_samples = round(target_s * self._sample_rate_hz)
         deadline = loop.time() + max_wait_s
-        while True:
+        generation = self._interruption_generation
+        while generation == self._interruption_generation:
             if self._flush_requested or self._interrupted_event.is_set():
                 return
             if not self._playback_enabled.is_set():
