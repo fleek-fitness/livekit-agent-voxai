@@ -68,7 +68,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._publication: rtc.LocalTrackPublication | None = None
         self._subscribed_fut = asyncio.Future[None]()
 
-        self._audio_buf = utils.aio.Chan[rtc.AudioFrame]()
+        self._audio_buf = utils.aio.Chan[rtc.AudioFrame | None]()
         self._audio_bstream = utils.audio.AudioByteStream(
             sample_rate, num_channels, samples_per_channel=sample_rate // 20
         )
@@ -218,7 +218,12 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
     def pause(self) -> None:
         super().pause()
+        if not self._playback_enabled.is_set():
+            return
         self._playback_enabled.clear()
+        if self._audio_source.queued_duration > 0:
+            # Wake even when the byte stream is still assembling the next frame.
+            self._audio_buf.send_nowait(None)
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
             self._bstream_flush_timer = None
@@ -235,7 +240,10 @@ class _ParticipantAudioOutput(io.AudioOutput):
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
             self._bstream_flush_timer = None
-        if not self._playback_enabled.is_set():
+        if (
+            not self._playback_enabled.is_set()
+            or not self._audio_bstream.buffered_samples_per_channel
+        ):
             return
         queued = (
             self._audio_source.queued_duration
@@ -477,22 +485,30 @@ class _ParticipantAudioOutput(io.AudioOutput):
         async for frame in self._audio_buf:
             interruption_generation = self._interruption_generation
             self._forwarding_idle.clear()
-            self._buffered_samples -= frame.samples_per_channel
+            if frame is not None:
+                self._buffered_samples -= frame.samples_per_channel
             try:
                 if not self._playback_enabled.is_set():
                     queued = self._audio_source.queued_duration
-                    fade_duration = 0.0
-                    if self._fade_out_ms > 0:
-                        fade_duration = await self._play_fade_tail()
-                    else:
-                        self._audio_source.clear_queue()
-                    self._source_discarded_duration += max(queued - fade_duration, 0)
-                    # the dropped queue never plays, so the next run resumes past it
-                    self._report_run(
-                        offset=self._source_pushed_duration - queued + fade_duration,
-                        ended_at=time.time(),
-                        resumes_at=self._source_pushed_duration,
-                    )
+                    if queued > 0 or self._dry_at is not None:
+                        fade_duration = 0.0
+                        if self._fade_out_ms > 0:
+                            fade_duration = await self._play_fade_tail()
+                        else:
+                            self._audio_source.clear_queue()
+                        self._source_discarded_duration += max(queued - fade_duration, 0)
+                        # the dropped queue never plays, so the next run resumes past it
+                        self._report_run(
+                            offset=self._source_pushed_duration - queued + fade_duration,
+                            ended_at=time.time(),
+                            resumes_at=self._source_pushed_duration,
+                        )
+                    if frame is None:
+                        if self._fade_out_ms > 0:
+                            self._fade_in_remaining = int(
+                                self._fade_in_ms / 1000 * self._sample_rate_hz
+                            )
+                        continue
                     await self._playback_enabled.wait()
                     # drop a paused frame when its original segment was interrupted.
                     if interruption_generation != self._interruption_generation:
@@ -502,6 +518,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
                             self._fade_in_ms / 1000 * self._sample_rate_hz
                         )
                     # TODO(long): ignore frames from previous syllable
+
+                if frame is None:
+                    continue
 
                 if self._interrupted_event.is_set() or self._pushed_duration == 0:
                     if self._interrupted_event.is_set() and self._flush_task:

@@ -195,8 +195,7 @@ async def test_a_cleared_queue_leaves_a_hole_rather_than_a_short_tail() -> None:
         h.source.queued_duration = 0.2  # 0.2s queued and about to be thrown away
 
         h.sink.pause()
-        await h.sink.capture_frame(_frame(0.1))
-        await h.settle()  # the forwarding task notices the pause and clears the queue
+        await h.settle()  # pause must clear the source even without another frame
         assert h.source.cleared == 1
 
     assert len(h.progress) == 1
