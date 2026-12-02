@@ -92,6 +92,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._fade_ring: deque[rtc.AudioFrame] = deque()
         self._fade_ring_duration = 0.0
         self._fade_in_remaining = 0  # samples left to ramp in after resume
+        self._pause_fade_end: float | None = None
         self._fade_tail_active = False
 
         # voxai: collect the start of each answer, then optionally collect again after a dry
@@ -224,11 +225,21 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
         # a detaching sink never reaches the playout wait, so the playhead is reported here
         self._report_run(
-            offset=self._source_pushed_duration - self._audio_source.queued_duration,
+            offset=self._playhead(self._audio_source.queued_duration),
             ended_at=time.time(),
         )
         self._interrupted_event.set()
         self._prebuffer_wakeup.set()  # a held prebuffer is dropped, not played
+
+    def _playhead(self, queued: float) -> float:
+        # During a pause fade the device queue ends at the fade tail, before the
+        # hole in the original segment. Resume starts beyond that hole.
+        end = (
+            self._pause_fade_end
+            if self._pause_fade_end is not None
+            else self._source_pushed_duration
+        )
+        return max(0.0, end - queued)
 
     def playback_state(self) -> PlaybackState:
         """Public read of the playhead for consumers that pace work against playback.
@@ -238,7 +249,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         ``paused`` is true while playback is held. Safe to call at any time and cheap.
         """
         return PlaybackState(
-            position=max(0.0, self._source_pushed_duration - self._audio_source.queued_duration),
+            position=self._playhead(self._audio_source.queued_duration),
             run_offset=self._run_offset,
             paused=not self._playback_enabled.is_set(),
         )
@@ -353,6 +364,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 self._audio_buf.recv_nowait()
             self._buffered_samples = 0
 
+            position_before_clear = self._playhead(queued_duration)
             pushed_duration = max(pushed_duration - queued_duration, 0)
             fade_duration = 0.0
             if self._fade_out_ms > 0:
@@ -362,7 +374,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 self._audio_source.clear_queue()
             # the playhead stops where the cleared queue begins
             self._report_run(
-                offset=self._source_pushed_duration - queued_duration + fade_duration,
+                offset=position_before_clear + fade_duration,
                 ended_at=time.time(),
             )
             wait_for_playout.cancel()
@@ -373,6 +385,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
         self._run_offset = 0.0
 
+        self._pause_fade_end = None
         self._flush_requested = False
         self._pushed_duration = 0
         self._source_pushed_duration = 0
@@ -468,6 +481,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         )
         generation = self._interruption_generation
         if paused:
+            self._pause_fade_end = self._source_pushed_duration - queued + tail.duration
             self._source_discarded_duration -= tail.duration
         try:
             await self._audio_source.capture_frame(tail)
@@ -531,8 +545,12 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         fade_duration = 0.0
                         if self._fade_out_ms > 0:
                             fade_duration = await self._play_fade_tail(paused=True)
-                            if interruption_generation != self._interruption_generation:
+                            if (
+                                interruption_generation != self._interruption_generation
+                                or self._interrupted_event.is_set()
+                            ):
                                 continue
+                            self._pause_fade_end = None
                         else:
                             self._source_discarded_duration += queued
                             self._audio_source.clear_queue()

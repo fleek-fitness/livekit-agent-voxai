@@ -404,6 +404,16 @@ async def test_resume_after_pause_keeps_clock_stopped_until_audio_returns(monkey
 
 async def test_interrupt_counts_only_played_pause_fade(monkeypatch) -> None:
     out, source = _make(monkeypatch, prebuffer_ms=0, fade_out_ms=50)
+    progress = []
+    out.on("playback_progressed", progress.append)
+    cleared = []
+    clear_queue = source.clear_queue
+
+    def record_clear():
+        cleared.append(source.queued_duration)
+        clear_queue()
+
+    monkeypatch.setattr(source, "clear_queue", record_clear)
     task = asyncio.create_task(out._forward_audio())
     try:
         await out.capture_frame(_frame(200))
@@ -415,7 +425,10 @@ async def test_interrupt_counts_only_played_pause_fade(monkeypatch) -> None:
         out.flush()
         event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
         assert event.interrupted
-        assert event.playback_position == pytest.approx(0.025, abs=0.001)
+        before_fade, remaining_fade = cleared
+        expected = 0.2 - before_fade + source.captured[-1][1].duration - remaining_fade
+        assert event.playback_position == pytest.approx(expected, abs=0.001)
+        assert sum(run.duration for run in progress) == pytest.approx(expected, abs=0.001)
         assert out._source_discarded_duration == 0
     finally:
         await _stop(out, task)
