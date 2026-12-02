@@ -638,7 +638,7 @@ class _SyncedAudioOutput(io.AudioOutput):
         )
         self._synchronizer = synchronizer
         self._pushed_duration: float = 0.0
-        self._clear_finished_segment = False
+        self._cleared_impl_id: str | None = None
 
     @property
     def sample_rate(self) -> int | None:
@@ -650,7 +650,7 @@ class _SyncedAudioOutput(io.AudioOutput):
         # using barrier() on capture should be sufficient, flush() must not be called if
         # capture_frame isn't completed
         await self._synchronizer.barrier()
-        self._clear_finished_segment = False
+        self._cleared_impl_id = None
 
         if self.next_in_chain:
             await self.next_in_chain.capture_frame(frame)  # passthrough audio
@@ -692,9 +692,12 @@ class _SyncedAudioOutput(io.AudioOutput):
 
         if not self._pushed_duration:
             # A synchronous clear may already have closed this segment.
-            if not self._clear_finished_segment or self._synchronizer._impl.text_input_ended:
+            impl = self._synchronizer._impl
+            if self._cleared_impl_id is None or (
+                impl.id != self._cleared_impl_id and impl.text_input_ended
+            ):
                 self._synchronizer.rotate_segment()
-            self._clear_finished_segment = False
+            self._cleared_impl_id = None
             return
 
         self._synchronizer._impl.end_audio_input()
@@ -704,7 +707,7 @@ class _SyncedAudioOutput(io.AudioOutput):
             pending = self._pending_playback_count
             self.next_in_chain.clear_buffer()
             if pending and not self._pending_playback_count:
-                self._clear_finished_segment = True
+                self._cleared_impl_id = self._synchronizer._impl.id
 
     # this is going to be automatically called by the next_in_chain
     def on_playback_started(self, *, created_at: float) -> None:
