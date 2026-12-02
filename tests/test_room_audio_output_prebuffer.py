@@ -476,3 +476,21 @@ async def test_partial_clear_then_capture_through_proxy_waits_for_new_playout(
         assert second.playback_position == pytest.approx(0.05)
     finally:
         await _stop(out, task)
+
+
+async def test_clear_from_playback_started_discards_current_frame(monkeypatch) -> None:
+    out, source = _make(monkeypatch)
+    out.once("playback_started", lambda _: out.clear_buffer())
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await out.capture_frame(_frame(100))
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert event.interrupted and event.playback_position == 0
+        assert not source.captured
+        assert not out._first_frame_event.is_set()
+        await out.capture_frame(_frame(100))
+        out.flush()
+        event = await asyncio.wait_for(out.wait_for_playout(), timeout=1)
+        assert not event.interrupted and event.playback_position == pytest.approx(0.1)
+    finally:
+        await _stop(out, task)

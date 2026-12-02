@@ -228,6 +228,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 self._audio_buf.recv_nowait()
             self._pushed_duration = 0
             self._buffered_samples = 0
+            self._first_frame_event.clear()
+            self._fade_in_remaining = 0
             self._prebuffer_wakeup.set()
             super().flush()
             self.on_playback_finished(playback_position=0.0, interrupted=True)
@@ -650,13 +652,19 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     # the source ran out before this frame arrived
                     self._report_run(offset=self._source_pushed_duration, ended_at=self._dry_at)
 
+                self._set_refilling(False)
+                # Start/progress/buffering observers may synchronously clear this segment.
+                if (
+                    interruption_generation != self._interruption_generation
+                    or self._interrupted_event.is_set()
+                ):
+                    continue
                 self._source_pushed_duration += frame.duration
                 if self._fade_out_ms > 0:
                     if self._fade_in_remaining > 0:
                         frame = self._apply_fade_in(frame)
                     self._fade_ring_push(frame)
                 dry_at = time.time() + self._audio_source.queued_duration + frame.duration
-                self._set_refilling(False)
                 if self._reprime_s > 0:
                     self._watch_source_drain(submitted=frame.duration)
                 await self._audio_source.capture_frame(frame)
