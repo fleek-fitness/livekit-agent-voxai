@@ -794,6 +794,14 @@ async def forward_generation(
             out.played = "full"
         return out
     finally:
+        if (
+            out.playback_position > 0
+            and out.audio_out is not None
+            and audio_output is not None
+            and audio_output.captured_playout_segments > out.audio_out.captured_segments_before
+        ):
+            # Some sinks only report a position at the end of playout.
+            speech_handle._output_started = True
         await utils.aio.cancel_and_wait(*forward_tasks)
 
 
