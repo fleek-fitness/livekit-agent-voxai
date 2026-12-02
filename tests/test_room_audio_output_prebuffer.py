@@ -132,20 +132,12 @@ async def test_short_answer_flush_is_prompt_and_complete(monkeypatch) -> None:
     await _stop(out, task)
 
 
-async def test_mid_answer_exhaustion_collects_again_without_loss(monkeypatch) -> None:
+async def test_mid_answer_exhaustion_collects_again_without_loss(monkeypatch, caplog) -> None:
     import logging
 
     from livekit.agents.log import logger as lk_logger
 
-    records: list[str] = []
-
-    class _H(logging.Handler):
-        def emit(self, record):
-            records.append(record.getMessage())
-
-    handler = _H(level=logging.INFO)
-    lk_logger.addHandler(handler)
-    lk_logger.setLevel(logging.INFO)
+    caplog.set_level(logging.INFO, logger=lk_logger.name)
     out, source = _make(monkeypatch, reprime_ms=PRE_MS)
     task = asyncio.create_task(out._forward_audio())
     for _ in range(4):
@@ -165,8 +157,7 @@ async def test_mid_answer_exhaustion_collects_again_without_loss(monkeypatch) ->
     out.flush()
     await _settle()
     assert _played(source) == pytest.approx(0.35, abs=0.001)  # 200ms + 150ms, none lost
-    lk_logger.removeHandler(handler)
-    waits = [m for m in records if "playout_prebuffer_wait" in m]
+    waits = [m for m in caplog.messages if "playout_prebuffer_wait" in m]
     assert len(waits) == 2  # the first collect and the mid-answer refill
     assert "since_dry_ms=-1" in waits[0] and "since_dry_ms=-1" not in waits[1]
     await _stop(out, task)
@@ -269,7 +260,7 @@ async def test_clear_and_flush_during_hold_then_next_answer_is_clean(monkeypatch
     await _settle(0.05)
     assert source.captured == []  # held audio dropped, none leaked
     assert len(finished) == 1 and finished[0].interrupted
-    assert out._buffered_duration == 0.0 and not out._flush_requested
+    assert out._buffered_samples == 0 and not out._flush_requested
 
     # next answer behaves like a fresh one: held, then played whole
     await out.capture_frame(_frame())
@@ -309,3 +300,21 @@ async def test_pause_flush_clear_then_immediate_resume_drops_old_frame(monkeypat
     await _settle()
     assert _played(source) == pytest.approx(0.15, abs=0.001)  # next answer plays whole
     await _stop(out, task)
+
+
+@pytest.mark.parametrize("target_ms", [275, 500])
+@pytest.mark.parametrize("refill", [False, True])
+async def test_exact_target_starts_without_more_input(monkeypatch, target_ms, refill) -> None:
+    out, source = _make(monkeypatch, prebuffer_ms=0 if refill else target_ms, reprime_ms=target_ms)
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        if refill:
+            await out.capture_frame(_frame(50))
+            await _settle()
+            await asyncio.sleep(source.queued_duration + 0.01)
+        before = len(source.captured)
+        await out.capture_frame(_frame(target_ms))
+        await _settle()
+        assert len(source.captured) > before
+    finally:
+        await _stop(out, task)
