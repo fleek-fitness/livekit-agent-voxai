@@ -2728,7 +2728,12 @@ class AgentActivity(RecognitionHooks):
             chat_ctx=chat_ctx,
             schedule_speech=False,
             input_details=InputDetails(modality="audio"),
-            _early_tts=early_tts,
+            _early_tts=(
+                early_tts
+                if info.trigger_source == "preflight"
+                and self.preemptive_generation_opts.get("preflight_tts") is not None
+                else None
+            ),
         )
         if info.trigger_source == "preflight":
             self._preflight_candidates.append((speech_handle.id, info.new_transcript))
