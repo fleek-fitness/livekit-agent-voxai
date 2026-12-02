@@ -15,7 +15,7 @@ from livekit import rtc
 from livekit.agents.voice import io
 from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
 
 RATE = 48000
 
@@ -333,8 +333,7 @@ async def test_the_tail_waits_to_fill_a_frame_while_enough_is_queued() -> None:
 async def test_a_small_first_frame_waits_for_more() -> None:
     async with _Harness() as h:
         await h.push(0.01)
-        for _ in range(3):
-            await asyncio.sleep(0)
+        await asyncio.sleep(0.001)
         assert h.sink._bstream_flush_timer is None
         assert h.source.queued_duration == 0.0
         await h.push(0.04)

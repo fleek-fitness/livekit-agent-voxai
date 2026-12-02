@@ -1,15 +1,13 @@
 """Playout prebuffer of _ParticipantAudioOutput.
 
 The first prebuffer_ms of each answer is collected before playback starts. After the source
-runs dry mid-answer, reprime_ms controls whether the next audio is also collected. The source
-here drains on the real clock like rtc.AudioSource, so "dry mid-answer" happens by time
-passing, not by editing a value.
+runs dry mid-answer, reprime_ms controls whether the next audio is also collected. The test
+source drains on the event loop clock so its queue and the flush timers share virtual time.
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
 
 import numpy as np
 import pytest
@@ -19,7 +17,7 @@ from livekit.agents import utils
 from livekit.agents.voice.room_io import _output as output_module
 from livekit.agents.voice.room_io._output import _ParticipantAudioOutput
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
 
 SR = 24000
 PRE_MS = 100
@@ -34,10 +32,10 @@ class _ClockAudioSource:
 
     @property
     def queued_duration(self) -> float:
-        return max(0.0, self._end - time.monotonic())
+        return max(0.0, self._end - asyncio.get_running_loop().time())
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
-        now = time.monotonic()
+        now = asyncio.get_running_loop().time()
         self.captured.append((now, frame))
         self._end = max(self._end, now) + frame.duration
 
@@ -105,7 +103,7 @@ async def test_burst_starts_without_waiting(monkeypatch) -> None:
 async def test_trickle_waits_for_audio_length_not_longer(monkeypatch) -> None:
     out, source = _make(monkeypatch)
     task = asyncio.create_task(out._forward_audio())
-    t0 = time.monotonic()
+    t0 = asyncio.get_running_loop().time()
     await out.capture_frame(_frame())
     await _settle(0.06)
     assert source.captured == []  # 50ms collected < 100ms
@@ -331,3 +329,33 @@ async def test_clear_partial_first_frame_finishes_segment_once(monkeypatch) -> N
     assert finished == [event]
     assert event.interrupted and event.playback_position == 0
     assert not source.captured
+
+
+async def test_refill_suspends_transcript_through_interrupt(monkeypatch) -> None:
+    from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
+
+    from .fake_io import FakeTextOutput
+
+    out, source = _make(monkeypatch, reprime_ms=200)
+    sync = TranscriptSynchronizer(next_in_chain_audio=out, next_in_chain_text=FakeTextOutput())
+    sync.audio_output.on_attached()
+    sync.text_output.on_attached()
+    task = asyncio.create_task(out._forward_audio())
+    try:
+        await sync.audio_output.capture_frame(_frame(100))
+        await asyncio.sleep(0.12)
+        assert source.queued_duration == 0
+        await sync.audio_output.capture_frame(_frame(50))
+        await _settle()
+        assert sync._buffering
+        await sync.text_output.capture_text("unheard words ")
+        await asyncio.sleep(0.3)
+        assert sync._impl.synchronized_transcript == ""
+        sync.text_output.flush()
+        sync.audio_output.clear_buffer()
+        sync.audio_output.flush()
+        event = await asyncio.wait_for(sync.audio_output.wait_for_playout(), timeout=2)
+        assert event.interrupted and not event.synchronized_transcript
+    finally:
+        await _stop(out, task)
+        await sync.aclose()

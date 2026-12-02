@@ -145,7 +145,12 @@ class AudioOutputCapabilities:
 
 
 class AudioOutput(
-    ABC, rtc.EventEmitter[Literal["playback_finished", "playback_started", "playback_progressed"]]
+    ABC,
+    rtc.EventEmitter[
+        Literal[
+            "playback_finished", "playback_started", "playback_progressed", "playback_buffering"
+        ]
+    ],
 ):
     def __init__(
         self,
@@ -185,7 +190,12 @@ class AudioOutput(
         if next_in_chain is not None:
             next_in_chain.on("playback_finished", self._forward_next_playback_finished)
             next_in_chain.on("playback_started", self._forward_next_playback_started)
+            next_in_chain.on("playback_buffering", self.on_playback_buffering)
             next_in_chain.on("playback_progressed", self._forward_next_playback_progressed)
+
+    def on_playback_buffering(self, buffering: bool) -> None:
+        """Report a mid-segment refill that suspends audible playout."""
+        self.emit("playback_buffering", buffering)
 
     def _forward_next_playback_finished(self, ev: PlaybackFinishedEvent) -> None:
         self.on_playback_finished(
@@ -382,6 +392,8 @@ class _AudioSinkProxy(AudioOutput):
         if old is not None:
             # a clear can finish a segment that is not over, and that call is the proxy's
             old.off("playback_finished", self._forward_next_playback_finished)
+            old.off("playback_buffering", self.on_playback_buffering)
+            self.on_playback_buffering(False)
             old.off("playback_started", self._forward_next_playback_started)
             if self._pending_playback_count > 0:
                 # a sink ends a segment when it is flushed, and nothing flushes this one
@@ -421,6 +433,7 @@ class _AudioSinkProxy(AudioOutput):
         self._next_in_chain = new
 
         new.on("playback_finished", self._forward_next_playback_finished)
+        new.on("playback_buffering", self.on_playback_buffering)
         new.on("playback_started", self._forward_next_playback_started)
         new.on("playback_progressed", self._forward_next_playback_progressed)
         if self._attached:
