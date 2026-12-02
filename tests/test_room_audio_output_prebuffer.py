@@ -107,11 +107,13 @@ async def test_trickle_waits_for_audio_length_not_longer(monkeypatch) -> None:
     t0 = asyncio.get_running_loop().time()
     await out.capture_frame(_frame())
     await _settle(0.06)
+    assert out.playback_state().paused
     assert source.captured == []  # 50ms collected < 100ms
     await out.capture_frame(_frame())
     await out.capture_frame(_frame())
     await _settle()
     assert source.captured
+    assert not out.playback_state().paused
     assert source.captured[0][0] - t0 >= 0.06
     await _stop(out, task)
 

@@ -440,10 +440,9 @@ class _SegmentSynchronizerImpl:
             self._out_ch.send_nowait(
                 TimedString(word, end_time=time.time() - self._start_wall_time)
             )
-            await self._sleep_if_not_closed(delay / 2.0)
-
             self._text_data.forwarded_hyphens += word_hyphens
             self._text_data.forwarded_text += word
+            await self._sleep_if_not_closed(delay / 2.0)
 
     def _calc_hyphens(self, text: str) -> list[str]:
         """Calculate hyphens for text."""

@@ -527,6 +527,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return
+            self._set_refilling(True)
             self._prebuffer_wakeup.clear()
             try:
                 await asyncio.wait_for(self._prebuffer_wakeup.wait(), timeout=remaining)
@@ -595,8 +596,6 @@ class _ParticipantAudioOutput(io.AudioOutput):
                     target_s = self._reprime_s if is_reprime else self._prebuffer_s
                     if target_s > 0:
                         _wait_started = time.monotonic()
-                        if is_reprime:
-                            self._set_refilling(True)
                         await self._wait_for_prebuffer(
                             frame.samples_per_channel,
                             target_s=target_s,
@@ -645,8 +644,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                         frame = self._apply_fade_in(frame)
                     self._fade_ring_push(frame)
                 dry_at = time.time() + self._audio_source.queued_duration + frame.duration
+                self._set_refilling(False)
                 if self._reprime_s > 0:
-                    self._set_refilling(False)
                     self._watch_source_drain(submitted=frame.duration)
                 await self._audio_source.capture_frame(frame)
                 if interruption_generation != self._interruption_generation:
