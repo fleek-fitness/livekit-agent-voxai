@@ -412,7 +412,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         ivr_detection: bool = False,
         user_away_timeout: float | None = 15.0,
         transcription_timeout: float | None = None,
-        pending_interim_hold: float = 0.5,
+        pending_interim_hold: float = 0.3,
         session_close_transcript_timeout: float = 2.0,
         interruption_ignore_words: list[str] | None = None,
         enable_dynamic_interruption: bool = False,
@@ -510,7 +510,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 a user turn while speech of it is still only an interim transcript, so that
                 its final joins the turn. Turns without a pending interim, or whose last interim
                 is more than a second old, are not delayed.
-                Defaults to ``0.5``, set to ``0`` to disable.
+                Defaults to ``0.3``, set to ``0`` to disable.
             transcription_timeout (float, optional): If set, emit a
                 ``user_transcription_timeout`` event when VAD detects user speech
                 during the user's turn but no non-empty final transcript arrives

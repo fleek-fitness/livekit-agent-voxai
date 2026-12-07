@@ -20,6 +20,7 @@ from livekit.agents import Agent, AgentSession, function_tool, vad
 from livekit.agents.llm import FunctionToolCall
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 from livekit.agents.voice.audio_recognition import _EndOfTurnInfo
+from livekit.agents.voice.events import PreemptiveGenerationOutcomeEvent
 
 from .fake_llm import FakeLLM, FakeLLMResponse
 
@@ -100,6 +101,22 @@ class _Call:
             SpeechEvent(
                 type=SpeechEventType.INTERIM_TRANSCRIPT,
                 alternatives=[SpeechData(language="en", text=text)],
+            )
+        )
+
+    async def secondary_preflight(self, text: str) -> None:
+        """A guess from a second recognizer: the words since the primary's last final."""
+        await self.recognition._on_stt_event(
+            SpeechEvent(
+                type=SpeechEventType.PREFLIGHT_TRANSCRIPT,
+                alternatives=[
+                    SpeechData(
+                        language="en",
+                        text=text,
+                        confidence=1.0,
+                        metadata={"preflight_unconfirmed": True, "source": "shadow_endpoint"},
+                    )
+                ],
             )
         )
 
@@ -192,7 +209,7 @@ def _replies(call: _Call) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("final_after", [0.1, 0.4])
+@pytest.mark.parametrize("final_after", [0.1, 0.22])
 async def test_second_part_still_interim_at_end_of_speech_is_answered_once(
     final_after: float,
 ) -> None:
@@ -220,7 +237,7 @@ async def test_without_a_pending_interim_the_turn_is_not_held() -> None:
         await asyncio.sleep(0.3)
 
         assert call.texts == [FIRST]
-        assert call.commits[0][1] - ended < 0.3
+        assert call.commits[0][1] - ended < 0.25
         # the first part alone is the whole turn, so its tool call runs
         assert call.agent.skipped == 1
 
@@ -235,7 +252,7 @@ async def test_a_stale_interim_is_not_waited_for() -> None:
         await asyncio.sleep(0.6)
 
         assert call.texts == [FIRST]
-        assert call.commits[0][1] - ended < 0.3
+        assert call.commits[0][1] - ended < 0.25
 
 
 async def test_an_interim_replayed_after_being_held_back_keeps_its_age() -> None:
@@ -253,18 +270,18 @@ async def test_an_interim_replayed_after_being_held_back_keeps_its_age() -> None
         await asyncio.sleep(0.8)
 
         assert call.texts == [FIRST]
-        assert call.commits[0][1] - released < 0.3
+        assert call.commits[0][1] - released < 0.25
 
 
 async def test_interim_without_a_final_commits_once_after_the_hold() -> None:
     async with _call() as call:
         ended = await call.pause_and_go_on()
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.15)
         assert call.commits == []
-        await asyncio.sleep(0.7)
+        await asyncio.sleep(0.6)
 
         assert call.texts == [FIRST]
-        assert 0.45 <= call.commits[0][1] - ended < 0.9
+        assert 0.3 <= call.commits[0][1] - ended < 0.55
         assert call.agent.skipped == 1
 
 
@@ -283,17 +300,17 @@ async def test_final_after_the_hold_does_not_commit_a_second_turn() -> None:
 async def test_rescheduled_end_of_turn_keeps_the_first_deadline() -> None:
     async with _call() as call:
         ended = await call.pause_and_go_on()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.1)
         # both paths ask for the end of the turn again while it is held
         chat_ctx = call.session.history
         call.recognition._run_eou_detection(chat_ctx, trigger="stt")
         call.recognition._run_eou_detection(chat_ctx, trigger="vad")
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.1)
         call.recognition._run_eou_detection(chat_ctx, trigger="stt")
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.5)
 
         assert call.texts == [FIRST]
-        assert 0.45 <= call.commits[0][1] - ended < 0.75
+        assert 0.3 <= call.commits[0][1] - ended < 0.5
         assert call.agent.skipped == 1
 
 
@@ -311,40 +328,40 @@ async def test_a_later_stt_end_of_speech_does_not_move_the_deadline() -> None:
         await call.interim("what")
         spoken = time.monotonic()
         await _stt(SpeechEventType.END_OF_SPEECH, speech_end_time=time.time())
-        # held from 0.3s to 0.8s; shortly before that the provider moves the end of speech
-        await asyncio.sleep(0.7)
+        # held from 0.3s to 0.6s; shortly before that the provider moves the end of speech
+        await asyncio.sleep(0.5)
         assert call.commits == []
         await _stt(SpeechEventType.END_OF_SPEECH, speech_end_time=time.time())
         await asyncio.sleep(0.6)
 
         assert call.texts == [FIRST]
-        assert 0.75 <= call.commits[0][1] - spoken < 0.95
+        assert 0.55 <= call.commits[0][1] - spoken < 0.75
 
 
 async def test_a_slow_turn_detector_does_not_move_the_deadline() -> None:
     detector = _TurnDetector()
     async with _call(turn_detection=detector) as call:
         ended = await call.pause_and_go_on()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.1)
         detector.delay = 2.0
         call.recognition._run_eou_detection(call.session.history, trigger="stt")
         await asyncio.sleep(0.6)
 
         assert call.texts == [FIRST]
-        assert 0.45 <= call.commits[0][1] - ended < 0.75
+        assert 0.3 <= call.commits[0][1] - ended < 0.55
 
 
 async def test_a_new_interim_after_the_final_does_not_extend_the_hold() -> None:
     async with _call() as call:
         ended = await call.pause_and_go_on()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.15)
         # a final and, before the rescheduled task runs, another interim
         await call.second_final()
         await call.interim("please")
         await asyncio.sleep(0.8)
 
         assert call.texts == [BOTH]
-        assert 0.45 <= call.commits[0][1] - ended < 0.75
+        assert 0.3 <= call.commits[0][1] - ended < 0.47
         assert call.agent.skipped == 0
 
 
@@ -352,7 +369,7 @@ async def test_new_speech_during_the_hold_cancels_it() -> None:
     async with _call() as call:
         await call.pause_and_go_on()
         second_span = (call.speech_started_at, call.speech_ended_at)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.15)
         await call.start_speech()
         await asyncio.sleep(0.6)
         assert call.commits == []
@@ -360,15 +377,63 @@ async def test_new_speech_during_the_hold_cancels_it() -> None:
         # the next end of speech gets a hold of its own
         await call.interim("what time is")
         ended = await call.end_speech()
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.15)
         assert call.commits == []
         await call.final(SECOND, second_span)
         await asyncio.sleep(0.5)
 
         assert call.texts == [BOTH]
-        assert call.commits[0][1] - ended < 0.45
+        assert call.commits[0][1] - ended < 0.3
         assert call.agent.skipped == 0
         assert _replies(call) == ["It is noon."]
+
+
+async def test_a_secondary_preflight_alone_does_not_hold_the_turn() -> None:
+    async with _call(pending_interim_hold=10.0) as call:
+        await call.start_speech()
+        await call.final(FIRST, (call.speech_started_at, time.time()))
+        await call.secondary_preflight(SECOND)
+        ended = await call.end_speech()
+        await asyncio.sleep(0.3)
+
+        assert call.texts == [FIRST]
+        assert call.commits[0][1] - ended < 0.25
+
+
+async def test_secondary_preflight_during_the_hold_is_reused_by_the_commit() -> None:
+    async with _call() as call:
+        outcomes: list[PreemptiveGenerationOutcomeEvent] = []
+        call.session.on("preemptive_generation_outcome", outcomes.append)
+        await call.pause_and_go_on()
+        await asyncio.sleep(0.1)
+        await call.secondary_preflight(SECOND)
+        assert call.commits == []
+        activity = call.session._activity
+        assert activity is not None and activity._preemptive_generation is not None
+        candidate = activity._preemptive_generation
+        assert candidate.info.new_transcript == BOTH
+        await asyncio.sleep(0.05)
+        await call.second_final()
+        await asyncio.sleep(0.5)
+
+        assert call.texts == [BOTH]
+        reused = [(o.speech_id, o.trigger_source) for o in outcomes if o.outcome == "reused"]
+        assert reused == [(candidate.speech_handle.id, "preflight")]
+        assert call.agent.skipped == 0
+        assert _replies(call) == ["It is noon."]
+
+
+async def test_secondary_preflight_after_the_hold_does_not_commit_again() -> None:
+    async with _call() as call:
+        await call.pause_and_go_on()
+        await asyncio.sleep(0.5)
+        assert call.texts == [FIRST]
+        await call.secondary_preflight(SECOND)
+        await asyncio.sleep(0.5)
+
+        assert call.texts == [FIRST]
+        assert call.agent.skipped == 1
+        assert _replies(call) == []
 
 
 async def test_zero_disables_the_hold() -> None:
@@ -377,7 +442,7 @@ async def test_zero_disables_the_hold() -> None:
         await asyncio.sleep(0.3)
 
         assert call.texts == [FIRST]
-        assert call.commits[0][1] - ended < 0.3
+        assert call.commits[0][1] - ended < 0.25
 
 
 async def test_closing_during_the_hold_commits_without_waiting() -> None:
