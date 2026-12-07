@@ -134,8 +134,28 @@ class _Call:
         await self.final(SECOND, (self.speech_started_at, self.speech_ended_at))
 
 
+class _TurnDetector:
+    model = "fake"
+    provider = "fake"
+
+    def __init__(self) -> None:
+        self.delay = 0.0
+
+    async def supports_language(self, language: object) -> bool:
+        return True
+
+    async def unlikely_threshold(self, language: object) -> float:
+        return 0.5
+
+    async def predict_end_of_turn(self, chat_ctx: object) -> float:
+        await asyncio.sleep(self.delay)
+        return 1.0
+
+
 @asynccontextmanager
-async def _call(**session_options: Any) -> AsyncIterator[_Call]:
+async def _call(
+    *, turn_detection: Any = "vad", endpointing_delay: float = 0.05, **session_options: Any
+) -> AsyncIterator[_Call]:
     llm = FakeLLM(
         fake_responses=[
             FakeLLMResponse(
@@ -151,8 +171,8 @@ async def _call(**session_options: Any) -> AsyncIterator[_Call]:
     session: AgentSession[None] = AgentSession(
         llm=llm,
         turn_handling={
-            "turn_detection": "vad",
-            "endpointing": {"min_delay": 0.05, "max_delay": 0.05},
+            "turn_detection": turn_detection,
+            "endpointing": {"min_delay": endpointing_delay, "max_delay": endpointing_delay},
         },
         **session_options,
     )
@@ -218,6 +238,24 @@ async def test_a_stale_interim_is_not_waited_for() -> None:
         assert call.commits[0][1] - ended < 0.3
 
 
+async def test_an_interim_replayed_after_being_held_back_keeps_its_age() -> None:
+    async with _call() as call:
+        await call.start_speech()
+        first_span = (call.speech_started_at, time.time())
+        await call.end_speech()
+        # both transcripts arrive while they are held back during agent speech
+        call.recognition._transcript_gate_active = True
+        await call.final(FIRST, first_span)
+        await call.interim("what")
+        await asyncio.sleep(1.1)
+        released = time.monotonic()
+        call.recognition._flush_held_transcripts()
+        await asyncio.sleep(0.8)
+
+        assert call.texts == [FIRST]
+        assert call.commits[0][1] - released < 0.3
+
+
 async def test_interim_without_a_final_commits_once_after_the_hold() -> None:
     async with _call() as call:
         ended = await call.pause_and_go_on()
@@ -257,6 +295,43 @@ async def test_rescheduled_end_of_turn_keeps_the_first_deadline() -> None:
         assert call.texts == [FIRST]
         assert 0.45 <= call.commits[0][1] - ended < 0.75
         assert call.agent.skipped == 1
+
+
+async def test_a_later_stt_end_of_speech_does_not_move_the_deadline() -> None:
+    async with _call(endpointing_delay=0.3) as call:
+        # the session has no STT instance to select this mode with
+        call.recognition._turn_detection_mode = "stt"
+        call.recognition._vad_base_turn_detection = False
+
+        async def _stt(type: SpeechEventType, **kwargs: Any) -> None:
+            await call.recognition._on_stt_event(SpeechEvent(type=type, **kwargs))
+
+        await _stt(SpeechEventType.START_OF_SPEECH)
+        await call.final(FIRST, (time.time() - 0.1, time.time()))
+        await call.interim("what")
+        spoken = time.monotonic()
+        await _stt(SpeechEventType.END_OF_SPEECH, speech_end_time=time.time())
+        # held from 0.3s to 0.8s; shortly before that the provider moves the end of speech
+        await asyncio.sleep(0.7)
+        assert call.commits == []
+        await _stt(SpeechEventType.END_OF_SPEECH, speech_end_time=time.time())
+        await asyncio.sleep(0.6)
+
+        assert call.texts == [FIRST]
+        assert 0.75 <= call.commits[0][1] - spoken < 0.95
+
+
+async def test_a_slow_turn_detector_does_not_move_the_deadline() -> None:
+    detector = _TurnDetector()
+    async with _call(turn_detection=detector) as call:
+        ended = await call.pause_and_go_on()
+        await asyncio.sleep(0.2)
+        detector.delay = 2.0
+        call.recognition._run_eou_detection(call.session.history, trigger="stt")
+        await asyncio.sleep(0.6)
+
+        assert call.texts == [FIRST]
+        assert 0.45 <= call.commits[0][1] - ended < 0.75
 
 
 async def test_a_new_interim_after_the_final_does_not_extend_the_hold() -> None:
