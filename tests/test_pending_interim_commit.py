@@ -187,3 +187,117 @@ async def test_second_part_still_interim_at_end_of_speech_is_answered_once(
         # the tool call prepared from the first part alone never ran
         assert call.agent.skipped == 0
         assert _replies(call) == ["It is noon."]
+
+
+async def test_without_a_pending_interim_the_turn_is_not_held() -> None:
+    async with _call() as call:
+        await call.start_speech()
+        await call.interim("I was")
+        await call.interim("I was wandering")
+        await call.interim(FIRST)
+        await call.final(FIRST, (call.speech_started_at, time.time()))
+        ended = await call.end_speech()
+        await asyncio.sleep(0.3)
+
+        assert call.texts == [FIRST]
+        assert call.commits[0][1] - ended < 0.3
+        # the first part alone is the whole turn, so its tool call runs
+        assert call.agent.skipped == 1
+
+
+async def test_interim_without_a_final_commits_once_after_the_hold() -> None:
+    async with _call() as call:
+        ended = await call.pause_and_go_on()
+        await asyncio.sleep(0.3)
+        assert call.commits == []
+        await asyncio.sleep(0.7)
+
+        assert call.texts == [FIRST]
+        assert 0.45 <= call.commits[0][1] - ended < 0.9
+        assert call.agent.skipped == 1
+
+
+async def test_final_after_the_hold_does_not_commit_a_second_turn() -> None:
+    async with _call() as call:
+        await call.pause_and_go_on()
+        await asyncio.sleep(0.65)
+        await call.second_final()
+        await asyncio.sleep(0.5)
+
+        assert call.texts == [FIRST]
+        assert call.late_finals == [SECOND]
+        assert call.agent.skipped == 1
+
+
+async def test_rescheduled_end_of_turn_keeps_the_first_deadline() -> None:
+    async with _call() as call:
+        ended = await call.pause_and_go_on()
+        await asyncio.sleep(0.2)
+        # both paths ask for the end of the turn again while it is held
+        chat_ctx = call.session.history
+        call.recognition._run_eou_detection(chat_ctx, trigger="stt")
+        call.recognition._run_eou_detection(chat_ctx, trigger="vad")
+        await asyncio.sleep(0.2)
+        call.recognition._run_eou_detection(chat_ctx, trigger="stt")
+        await asyncio.sleep(0.6)
+
+        assert call.texts == [FIRST]
+        assert 0.45 <= call.commits[0][1] - ended < 0.75
+        assert call.agent.skipped == 1
+
+
+async def test_a_new_interim_after_the_final_does_not_extend_the_hold() -> None:
+    async with _call() as call:
+        ended = await call.pause_and_go_on()
+        await asyncio.sleep(0.2)
+        # a final and, before the rescheduled task runs, another interim
+        await call.second_final()
+        await call.interim("please")
+        await asyncio.sleep(0.8)
+
+        assert call.texts == [BOTH]
+        assert 0.45 <= call.commits[0][1] - ended < 0.75
+        assert call.agent.skipped == 0
+
+
+async def test_new_speech_during_the_hold_cancels_it() -> None:
+    async with _call() as call:
+        await call.pause_and_go_on()
+        second_span = (call.speech_started_at, call.speech_ended_at)
+        await asyncio.sleep(0.2)
+        await call.start_speech()
+        await asyncio.sleep(0.6)
+        assert call.commits == []
+
+        # the next end of speech gets a hold of its own
+        ended = await call.end_speech()
+        await asyncio.sleep(0.2)
+        assert call.commits == []
+        await call.final(SECOND, second_span)
+        await asyncio.sleep(0.5)
+
+        assert call.texts == [BOTH]
+        assert call.commits[0][1] - ended < 0.45
+        assert call.agent.skipped == 0
+        assert _replies(call) == ["It is noon."]
+
+
+async def test_zero_disables_the_hold() -> None:
+    async with _call(pending_interim_hold=0) as call:
+        ended = await call.pause_and_go_on()
+        await asyncio.sleep(0.3)
+
+        assert call.texts == [FIRST]
+        assert call.commits[0][1] - ended < 0.3
+
+
+async def test_closing_during_the_hold_commits_without_waiting() -> None:
+    async with _call(pending_interim_hold=10.0) as call:
+        await call.pause_and_go_on()
+        await asyncio.sleep(0.2)
+        assert call.commits == []
+        async with asyncio.timeout(3):
+            await call.session.aclose()
+
+        # closing takes the interim into the turn itself, as it did before
+        assert call.texts == [f"{FIRST} what time"]

@@ -1249,6 +1249,7 @@ class AgentActivity(RecognitionHooks):
             stt_aligned_transcript=bool(self.stt.capabilities.aligned_transcript)
             if self.stt
             else False,
+            pending_interim_hold=self._session.options.pending_interim_hold,
         )
         stt_pipeline = reuse_resources.stt_pipeline if reuse_resources else None
         turn_detector_stream = reuse_resources.turn_detector_stream if reuse_resources else None

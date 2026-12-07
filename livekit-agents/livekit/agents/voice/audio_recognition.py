@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -503,6 +504,11 @@ class AudioRecognition:
 
     _completed_vad_bursts: deque[tuple[float, float]] | None = None
 
+    # bounded wait for the final of speech that is so far only an interim. The deadline is set by
+    # the turn's first hold and shared by every end-of-turn task that replaces it
+    _pending_interim_hold: float = 0.0
+    _pending_interim_deadline: float | None = None
+
     # late-ack merge state; immutable class-level defaults keep instances that skip __init__ valid
     _last_agent_speech_interval: tuple[float, float] | None = None
     _active_vad_speech_started_at: float | None = None
@@ -565,7 +571,9 @@ class AudioRecognition:
         stt_model: str | None = None,
         stt_provider: str | None = None,
         stt_aligned_transcript: bool = False,
+        pending_interim_hold: float = 0.0,
     ) -> None:
+        self._pending_interim_hold = pending_interim_hold
         self._session = session
         self._hooks = hooks
         self._audio_input_atask: asyncio.Task[None] | None = None
@@ -1565,6 +1573,7 @@ class AudioRecognition:
         return stream
 
     def _clear_user_turn(self) -> None:
+        self._pending_interim_deadline = None
         self._clear_late_ack_wait()
         self._held_segments.reset()
         self._completed_vad_bursts = None
@@ -2085,6 +2094,7 @@ class AudioRecognition:
 
             self._speaking = True
             self._last_speaking_time = stt_last_speaking_time
+            self._pending_interim_deadline = None
 
             if self._end_of_turn_task is not None:
                 self._end_of_turn_task.cancel()
@@ -2386,6 +2396,7 @@ class AudioRecognition:
             self._turn_detector_prediction_fut = None
             self._turn_detector_flushed = False
 
+            self._pending_interim_deadline = None
             if self._end_of_turn_task is not None:
                 self._end_of_turn_task.cancel()
 
@@ -2605,6 +2616,27 @@ class AudioRecognition:
 
     # endregion
 
+    async def _wait_for_pending_interim(self) -> None:
+        """Give speech that is so far only an interim a bounded time to become final.
+
+        Committing now would leave that speech out of the turn. Its final replaces the waiting
+        end-of-turn task, which then commits the whole transcript; without one, the turn is
+        committed as it is when the deadline passes.
+        """
+        if self._pending_interim_hold <= 0 or not self._audio_interim_transcript:
+            return
+
+        if self._pending_interim_deadline is None:
+            self._pending_interim_deadline = time.monotonic() + self._pending_interim_hold
+
+        remaining = self._pending_interim_deadline - time.monotonic()
+        if remaining <= 0:
+            return
+
+        logger.debug("holding end of turn for a pending transcript", extra={"max_wait": remaining})
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._closing.wait(), timeout=remaining)
+
     def _run_eou_detection(
         self,
         chat_ctx: llm.ChatContext,
@@ -2823,6 +2855,10 @@ class AudioRecognition:
                     delay_completed = True
                     pass
 
+            # a manual commit has already taken the interim into the transcript
+            if trigger != "manual":
+                await self._wait_for_pending_interim()
+
             confidence_avg = (
                 sum(self._final_transcript_confidence) / len(self._final_transcript_confidence)
                 if self._final_transcript_confidence
@@ -2858,6 +2894,7 @@ class AudioRecognition:
                 transcript_clock_suppressed=transcript_clock_suppressed,
                 backchannel_over_agent=self._turn_backchannel_over_agent,
             )
+            self._pending_interim_deadline = None
             committed = self._hooks.on_end_of_turn(turn_info)
             if committed:
                 self._record_confirmed_turn(
