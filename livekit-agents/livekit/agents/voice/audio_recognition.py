@@ -726,6 +726,7 @@ class AudioRecognition:
                             self._end_of_turn_task.cancel()
                     self._end_of_turn_task = None
                     self._user_turn_committed = False
+                    self._pending_interim_deadline = None
                     if self._turn_detector_stream is not None:
                         self._turn_detector_stream.cancel_inference()
                     self._turn_detector_prediction_fut = None
@@ -2007,7 +2008,7 @@ class AudioRecognition:
                 # Existing primary-provider preflights retain their old behavior.
                 self._record_final_transcript_time()
                 self._audio_interim_transcript = transcript
-                self._audio_interim_received_at = time.monotonic()
+                self._audio_interim_received_at = ev.created_at
             # Preflight includes all previously committed transcripts.
             self._audio_preflight_transcript = (self._audio_transcript + " " + transcript).lstrip()
 
@@ -2033,7 +2034,7 @@ class AudioRecognition:
                 else None,
             )
             self._audio_interim_transcript = ev.alternatives[0].text
-            self._audio_interim_received_at = time.monotonic()
+            self._audio_interim_received_at = ev.created_at
 
             if self._audio_preflight_transcript and self._audio_interim_transcript:
                 if self._hooks.on_preflight_stale(
@@ -2631,11 +2632,10 @@ class AudioRecognition:
             return
 
         if self._pending_interim_deadline is None:
-            now = time.monotonic()
             # an interim left this long without a final is not going to get one
-            if now - self._audio_interim_received_at > _STALE_INTERIM_AGE:
+            if time.time() - self._audio_interim_received_at > _STALE_INTERIM_AGE:
                 return
-            self._pending_interim_deadline = now + self._pending_interim_hold
+            self._pending_interim_deadline = time.monotonic() + self._pending_interim_hold
 
         remaining = self._pending_interim_deadline - time.monotonic()
         if remaining <= 0:
@@ -2691,7 +2691,11 @@ class AudioRecognition:
             unlikely_threshold: float | None = None
             backchannel_threshold: float | None = None
 
-            if turn_detector is not None:
+            # a turn already held for a pending transcript was evaluated before the hold
+            # began; neither the detector nor the endpointing delay may outlast its deadline
+            held_until = self._pending_interim_deadline if trigger != "manual" else None
+
+            if turn_detector is not None and held_until is None:
                 if not await turn_detector.supports_language(self._last_language):
                     logger.info("Turn detector does not support language %s", self._last_language)
                 else:
@@ -2855,6 +2859,8 @@ class AudioRecognition:
             extra_sleep = endpointing_delay
             if last_speaking_time:
                 extra_sleep += last_speaking_time - time.time()
+            if held_until is not None:
+                extra_sleep = min(extra_sleep, held_until - time.monotonic())
             delay_completed = False
             if extra_sleep > 0:
                 try:
