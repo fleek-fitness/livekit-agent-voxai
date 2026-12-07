@@ -299,6 +299,7 @@ class AgentSessionOptions:
     max_tool_steps: int
     user_away_timeout: float | None
     transcription_timeout: float | None
+    pending_interim_hold: float
     min_consecutive_speech_delay: float
     use_tts_aligned_transcript: bool | None
     tts_text_transforms: Sequence[TextTransforms] | None
@@ -411,6 +412,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         ivr_detection: bool = False,
         user_away_timeout: float | None = 15.0,
         transcription_timeout: float | None = None,
+        pending_interim_hold: float = 0.5,
         session_close_transcript_timeout: float = 2.0,
         interruption_ignore_words: list[str] | None = None,
         enable_dynamic_interruption: bool = False,
@@ -504,6 +506,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             user_away_timeout (float, optional): If set, set the user state as
                 "away" after this amount of time after user and agent are silent.
                 Defaults to ``15.0`` s, set to ``None`` to disable.
+            pending_interim_hold (float, optional): Longest time (s) to delay the end of
+                a user turn while speech of it is still only an interim transcript, so that
+                its final joins the turn. Turns without a pending interim are not delayed.
+                Defaults to ``0.5``, set to ``0`` to disable.
             transcription_timeout (float, optional): If set, emit a
                 ``user_transcription_timeout`` event when VAD detects user speech
                 during the user's turn but no non-empty final transcript arrives
@@ -595,6 +601,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             max_tool_steps=max_tool_steps,
             user_away_timeout=user_away_timeout,
             transcription_timeout=transcription_timeout,
+            pending_interim_hold=pending_interim_hold,
             min_consecutive_speech_delay=min_consecutive_speech_delay,
             tts_text_transforms=(
                 tts_text_transforms
