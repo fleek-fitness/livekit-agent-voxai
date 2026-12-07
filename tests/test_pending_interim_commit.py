@@ -352,16 +352,23 @@ async def test_a_slow_turn_detector_does_not_move_the_deadline() -> None:
 
 
 async def test_a_new_interim_after_the_final_does_not_extend_the_hold() -> None:
-    async with _call() as call:
-        ended = await call.pause_and_go_on()
-        await asyncio.sleep(0.15)
+    # a long hold keeps the checks below far from the deadline on a loaded machine
+    async with _call(pending_interim_hold=1.0) as call:
+        await call.pause_and_go_on()
+        await asyncio.sleep(0.3)
+        deadline = call.recognition._pending_interim_deadline
+        assert deadline is not None
         # a final and, before the rescheduled task runs, another interim
         await call.second_final()
         await call.interim("please")
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.2)
+
+        assert call.commits == []
+        assert call.recognition._pending_interim_deadline == deadline
+        await asyncio.sleep(1.0)
 
         assert call.texts == [BOTH]
-        assert 0.3 <= call.commits[0][1] - ended < 0.47
+        assert call.commits[0][1] < deadline + 0.2
         assert call.agent.skipped == 0
 
 
