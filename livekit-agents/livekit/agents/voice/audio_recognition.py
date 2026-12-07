@@ -60,6 +60,7 @@ _EOU_MAX_HISTORY_TURNS = 6
 # backoff before recreating the stt stream after an unrecoverable error
 _STT_RECONNECT_INTERVAL = 0.5
 _END_OF_TURN_CLOSE_TIMEOUT = 5.0
+_STALE_INTERIM_AGE = 1.0
 
 
 @dataclass
@@ -508,6 +509,7 @@ class AudioRecognition:
     # the turn's first hold and shared by every end-of-turn task that replaces it
     _pending_interim_hold: float = 0.0
     _pending_interim_deadline: float | None = None
+    _audio_interim_received_at: float = 0.0
 
     # late-ack merge state; immutable class-level defaults keep instances that skip __init__ valid
     _last_agent_speech_interval: tuple[float, float] | None = None
@@ -2005,6 +2007,7 @@ class AudioRecognition:
                 # Existing primary-provider preflights retain their old behavior.
                 self._record_final_transcript_time()
                 self._audio_interim_transcript = transcript
+                self._audio_interim_received_at = time.monotonic()
             # Preflight includes all previously committed transcripts.
             self._audio_preflight_transcript = (self._audio_transcript + " " + transcript).lstrip()
 
@@ -2030,6 +2033,7 @@ class AudioRecognition:
                 else None,
             )
             self._audio_interim_transcript = ev.alternatives[0].text
+            self._audio_interim_received_at = time.monotonic()
 
             if self._audio_preflight_transcript and self._audio_interim_transcript:
                 if self._hooks.on_preflight_stale(
@@ -2627,7 +2631,11 @@ class AudioRecognition:
             return
 
         if self._pending_interim_deadline is None:
-            self._pending_interim_deadline = time.monotonic() + self._pending_interim_hold
+            now = time.monotonic()
+            # an interim left this long without a final is not going to get one
+            if now - self._audio_interim_received_at > _STALE_INTERIM_AGE:
+                return
+            self._pending_interim_deadline = now + self._pending_interim_hold
 
         remaining = self._pending_interim_deadline - time.monotonic()
         if remaining <= 0:

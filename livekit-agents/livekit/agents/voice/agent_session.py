@@ -508,7 +508,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 Defaults to ``15.0`` s, set to ``None`` to disable.
             pending_interim_hold (float, optional): Longest time (s) to delay the end of
                 a user turn while speech of it is still only an interim transcript, so that
-                its final joins the turn. Turns without a pending interim are not delayed.
+                its final joins the turn. Turns without a pending interim, or whose last interim
+                is more than a second old, are not delayed.
                 Defaults to ``0.5``, set to ``0`` to disable.
             transcription_timeout (float, optional): If set, emit a
                 ``user_transcription_timeout`` event when VAD detects user speech

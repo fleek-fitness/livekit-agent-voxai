@@ -205,6 +205,19 @@ async def test_without_a_pending_interim_the_turn_is_not_held() -> None:
         assert call.agent.skipped == 1
 
 
+async def test_a_stale_interim_is_not_waited_for() -> None:
+    async with _call() as call:
+        await call.start_speech()
+        await call.final(FIRST, (call.speech_started_at, time.time()))
+        await call.interim("what")
+        await asyncio.sleep(1.1)
+        ended = await call.end_speech()
+        await asyncio.sleep(0.6)
+
+        assert call.texts == [FIRST]
+        assert call.commits[0][1] - ended < 0.3
+
+
 async def test_interim_without_a_final_commits_once_after_the_hold() -> None:
     async with _call() as call:
         ended = await call.pause_and_go_on()
@@ -270,6 +283,7 @@ async def test_new_speech_during_the_hold_cancels_it() -> None:
         assert call.commits == []
 
         # the next end of speech gets a hold of its own
+        await call.interim("what time is")
         ended = await call.end_speech()
         await asyncio.sleep(0.2)
         assert call.commits == []
