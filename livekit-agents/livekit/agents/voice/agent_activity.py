@@ -3084,7 +3084,9 @@ class AgentActivity(RecognitionHooks):
             self._cancel_false_interruption_timer()
             reply.interrupt()
         self._user_turn_completed_atask = self._create_speech_task(
-            self._late_final_reply_task(self._user_turn_completed_atask, message, reply),
+            self._late_final_reply_task(
+                self._user_turn_completed_atask, message, reply, since=time.time()
+            ),
             name="AgentActivity._late_final_reply_task",
         )
         return state
@@ -3095,18 +3097,19 @@ class AgentActivity(RecognitionHooks):
         old_task: asyncio.Task[None] | None,
         message: llm.ChatMessage,
         replaced: SpeechHandle | None,
+        *,
+        since: float,
     ) -> None:
         """Reply to a user message that is already in the history (see on_late_final_reanswer).
 
         `replaced` is the reply being replaced, None if the turn had not scheduled one yet. It is
-        the only speech this task interrupts.
+        the only speech this task interrupts. User input newer than `since`, when the re-answer was
+        accepted, holds the reply.
         """
         if old_task is not None:
             await asyncio.wait({old_task})
             if not old_task.cancelled():
                 old_task.result()
-
-        since = time.time()
 
         def _outdated() -> bool:
             return (

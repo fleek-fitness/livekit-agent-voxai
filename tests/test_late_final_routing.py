@@ -908,6 +908,7 @@ async def test_the_reanswer_interrupts_only_the_reply_it_replaces(own: bool) -> 
         None,
         ChatMessage(role="user", content=[TAIL]),
         replaced,
+        since=0.0,
     )
     assert current.interrupt.await_count == int(own)
     assert activity._generate_reply.call_count == int(own)
@@ -925,5 +926,53 @@ async def test_an_outdated_reanswer_leaves_background_speech_alone() -> None:
         None,
         ChatMessage(role="user", content=[TAIL]),
         None,
+        since=0.0,
     )
     activity._interrupt_background_speeches.assert_not_called()
+
+
+async def test_speech_that_ends_before_the_reanswer_starts_gets_the_only_reply() -> None:
+    """The newer speech starts and ends while the re-answer still waits for the turn's hook."""
+    actions = FakeActions()
+    tail = FakeFinal(text=TAIL, start_time=1.3, end_time=2.0, arrive_at=4.5)
+    actions.add_user_speech(
+        0.5, 2.0, FRONT, span="given", main_end=1.2, main_arrive_at=1.5, extra_finals=[tail]
+    )
+    actions.add_user_speech(5.0, 5.8, NEWER, stt_delay=0.8, span="given")
+    actions.add_llm(SECOND_REPLY, input=TAIL)
+    actions.add_tts(2.0, input=SECOND_REPLY)
+    actions.add_llm(NEWER_REPLY, input=NEWER)
+    actions.add_tts(1.0, input=NEWER_REPLY)
+
+    session = create_session(actions, extra_kwargs={"interruption_ignore_words": ["네"]})
+    model_inputs: list[str] = []
+    released = asyncio.Event()
+
+    class _Agent(Agent):
+        async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+            if new_message.text_content == FRONT:
+                while session.user_state != "speaking":
+                    await asyncio.sleep(0.01)
+                while session.user_state == "speaking":
+                    await asyncio.sleep(0.01)
+                released.set()
+
+        def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> Any:
+            users = [i for i in chat_ctx.items if getattr(i, "role", None) == "user"]
+            model_inputs.append(users[-1].text_content)
+            return Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+
+    playbacks: list[PlaybackFinishedEvent] = []
+    session.output.audio.on("playback_finished", playbacks.append)
+    await asyncio.wait_for(
+        run_session(session, _Agent(instructions="test"), drain_delay=5.0), timeout=40.0
+    )
+
+    assert released.is_set()
+    assert TAIL not in model_inputs
+    assert model_inputs.count(NEWER) == 1
+    assert len(playbacks) == 1
+    replies = [m.text_content for m in session.history.messages() if m.role == "assistant"]
+    assert replies == [NEWER_REPLY]
+    users = [m.text_content for m in session.history.messages() if m.role == "user"]
+    assert users == [FRONT, TAIL, NEWER]
