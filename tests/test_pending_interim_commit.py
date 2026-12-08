@@ -183,6 +183,7 @@ async def _call(
                 tool_calls=[FunctionToolCall(name="skip_turn", arguments="{}", call_id="skip")],
             ),
             FakeLLMResponse(input=BOTH, content="It is noon.", ttft=0.01, duration=0.02),
+            FakeLLMResponse(input=SECOND, content="It is noon.", ttft=0.01, duration=0.02),
         ]
     )
     session: AgentSession[None] = AgentSession(
@@ -285,7 +286,7 @@ async def test_interim_without_a_final_commits_once_after_the_hold() -> None:
         assert call.agent.skipped == 1
 
 
-async def test_final_after_the_hold_does_not_commit_a_second_turn() -> None:
+async def test_final_after_the_hold_is_answered_without_a_second_turn() -> None:
     async with _call() as call:
         await call.pause_and_go_on()
         await asyncio.sleep(0.65)
@@ -293,8 +294,24 @@ async def test_final_after_the_hold_does_not_commit_a_second_turn() -> None:
         await asyncio.sleep(0.5)
 
         assert call.texts == [FIRST]
-        assert call.late_finals == [SECOND]
+        assert call.late_finals == []
+        # the reply to the first part was a silent skip: the rest is answered once
         assert call.agent.skipped == 1
+        assert _replies(call) == ["It is noon."]
+        users = [m.text_content for m in call.session.history.messages() if m.role == "user"]
+        assert users == [FIRST, SECOND]
+
+
+async def test_a_filler_after_the_hold_is_only_recorded() -> None:
+    async with _call() as call:
+        await call.pause_and_go_on()
+        await asyncio.sleep(0.65)
+        await call.final("음...", (call.speech_started_at, call.speech_ended_at))
+        await asyncio.sleep(0.5)
+
+        assert call.texts == [FIRST]
+        assert call.late_finals == ["음..."]
+        assert _replies(call) == []
 
 
 async def test_rescheduled_end_of_turn_keeps_the_first_deadline() -> None:

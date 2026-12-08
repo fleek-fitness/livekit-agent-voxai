@@ -345,7 +345,13 @@ class RecognitionHooks(Protocol):
         restore_end: float | None = None,
     ) -> None: ...
     def on_late_final_reanswer(
-        self, *, turn_id: int, restore_end: float | None, reply_heard: bool
+        self,
+        ev: stt.SpeechEvent,
+        *,
+        turn_id: int,
+        span: tuple[float, float],
+        restore_end: float | None,
+        reply_heard: bool,
     ) -> str | None: ...
     def on_turn_released(self, turn_id: int) -> None: ...
     def on_empty_vad_segment_retired(self, start: float) -> None: ...
@@ -388,6 +394,8 @@ _MAX_SPAN_END_EXTENSION = 1.0
 LATE_FINAL_NEW_SOUND_MARGIN = 0.15
 # float slack so a span ending exactly one margin past the sound start is not pushed over by rounding
 _LATE_FINAL_MARGIN_EPSILON = 1e-6
+# hesitation sounds: on their own they never make a late final worth a new reply
+_FILLER_WORDS = ("음", "어", "아")
 
 
 def _extend_span_end(
@@ -495,7 +503,6 @@ class AudioRecognition:
     _vad_finalize_start: float | None = None
     _confirmed_turns: dict[int, _ConfirmedTurn] | None = None
     _last_reply_turn_id: int | None = None
-    _reanswer_pending_event: bool = False
     _next_turn_id: int = 0
     _turn_final_spans: list[tuple[float, float]] | None = None
     _stt_watermark: float | None = None
@@ -1749,8 +1756,6 @@ class AudioRecognition:
             and self._consume_late_final(ev)
         ):
             return
-        # a late final that gets a reply of its own is never held behind the agent's speech
-        reanswer, self._reanswer_pending_event = self._reanswer_pending_event, False
 
         if (
             ev.speech_end_time is None
@@ -1795,11 +1800,7 @@ class AudioRecognition:
             if self._agent_speaking and not self._transcript_gate_active:
                 self._hooks.interruption_by_audio_activity_enabled = True
 
-        if (
-            ev.type != stt.SpeechEventType.RECOGNITION_USAGE
-            and self._transcript_gate_active
-            and not reanswer
-        ):
+        if ev.type != stt.SpeechEventType.RECOGNITION_USAGE and self._transcript_gate_active:
             segment = self._held_segments.attribute(ev, speaking=self._speaking)
             # Unaligned providers may omit wall-clock timestamps. Take the VAD timing of the
             # ended segment the final was attributed to.
@@ -2129,9 +2130,8 @@ class AudioRecognition:
     def _consume_late_final(self, ev: stt.SpeechEvent) -> bool:
         """Record a final whose audio belongs to an already committed turn, as its own message.
 
-        The one exception is words the reply to that turn was made without (see
-        `_reanswer_skip_reason`): they are left to the normal path so they get a reply.
-        Otherwise it never touches the pending turn: no transcript, held segment, late-ack
+        Words the reply to that turn was made without (see `_reanswer_skip_reason`) are
+        recorded the same way and also get a reply that replaces it. Either way it never touches the pending turn: no transcript, held segment, late-ack
         state, end-of-turn timer or interruption is involved. A final whose audio cannot be tied
         to a committed turn or to a position before the pending turn is left to the normal path.
         """
@@ -2216,13 +2216,14 @@ class AudioRecognition:
         skipped = self._reanswer_skip_reason(ev.alternatives[0].text, owner, own_span)
         if skipped is None and owner is not None:
             reply_state = self._hooks.on_late_final_reanswer(
+                ev,
                 turn_id=owner.turn_id,
+                span=own_span,
                 restore_end=restore_end,
                 reply_heard=owner.reply_started_at is not None,
             )
             if reply_state is not None:
                 owner.reanswered = True
-                self._reanswer_pending_event = True
                 # interims held during the reply are earlier versions of these words
                 kept: deque[stt.SpeechEvent] = deque()
                 for held in self._transcript_buffer:
@@ -2238,7 +2239,7 @@ class AudioRecognition:
                     "late final routed as re-answer",
                     extra={"turn_id": owner.turn_id, "span": own_span, "reason": reply_state},
                 )
-                return False
+                return True
             skipped = "reply_not_replaceable"
 
         logger.info(
@@ -2281,11 +2282,17 @@ class AudioRecognition:
             )
         ):
             return "user_turn_pending"
-        if owner.reply_started_at is not None and span[1] > owner.reply_started_at:
+        # provider timestamps can run well past the audio they transcribe: the words end no later
+        # than the turn's own VAD segments they overlap (a sound begun after the turn is already
+        # covered by "user_turn_pending")
+        heard_end = max(
+            (end for start, end in owner.segments if start <= span[1] and span[0] <= end),
+            default=span[1],
+        )
+        if owner.reply_started_at is not None and min(span[1], heard_end) > owner.reply_started_at:
             return "spoken_during_reply"
-        if matches_ignore_words_exactly(
-            transcript, self._session.options.interruption_ignore_words
-        ):
+        ignore_words = self._session.options.interruption_ignore_words or []
+        if matches_ignore_words_exactly(transcript, [*ignore_words, *_FILLER_WORDS]):
             return "ignore_words"
         words, committed = (
             _normalize_preflight_transcript(text).replace("?", "").replace("\uff1f", "")
