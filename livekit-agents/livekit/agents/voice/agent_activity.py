@@ -299,6 +299,10 @@ class AgentActivity(RecognitionHooks):
 
         self._scheduling_atask: asyncio.Task[None] | None = None
         self._user_turn_completed_atask: asyncio.Task[None] | None = None
+        # the last committed reply turn and its reply, once there is one
+        self._turn_reply: tuple[int, SpeechHandle | None] | None = None
+        self._superseded_turn_id: int | None = None
+        self._last_scheduled_speech: SpeechHandle | None = None
         self._speech_tasks: list[asyncio.Task[Any]] = []
 
         self._preemptive_generation: _PreemptiveGeneration | None = None
@@ -1983,6 +1987,7 @@ class AgentActivity(RecognitionHooks):
                 # with perf_counter_ns(), collisions should be rare
                 pass
 
+        self._last_scheduled_speech = speech
         speech._mark_scheduled()
         self._wake_up_scheduling_task()
 
@@ -2996,6 +3001,51 @@ class AgentActivity(RecognitionHooks):
         self._agent._chat_ctx.insert(user_message)
         self._session._late_final_item_added(user_message, turn_id=turn_id)
 
+    def on_late_final_reanswer(
+        self, *, turn_id: int, restore_end: float | None, reply_heard: bool
+    ) -> str | None:
+        """Stop the reply to `turn_id` because a late final of that turn is about to be answered.
+
+        Returns the state the reply was in, or None when it must be left alone: the turn has no
+        reply, something newer than that reply was scheduled, it cannot be interrupted, or it
+        ended without any audio (there is no agent speech these words preceded).
+        """
+        if (
+            self._scheduling_paused
+            or self._new_turns_blocked
+            or not isinstance(self.llm, llm.LLM)
+            or self._turn_reply is None
+            or self._turn_reply[0] != turn_id
+        ):
+            return None
+
+        reply = self._turn_reply[1]
+        if reply is None:
+            # still in on_user_turn_completed: the reply is stopped as soon as it exists
+            task = self._user_turn_completed_atask
+            if task is None or task.done() or not self.allow_interruptions:
+                return None
+            self._superseded_turn_id = turn_id
+            state = "reply_pending"
+        elif reply is not self._last_scheduled_speech:
+            return None
+        elif reply.done() or reply.interrupted:
+            if not reply_heard:
+                return None
+            state = "reply_over"
+        elif not reply.allow_interruptions:
+            return None
+        else:
+            state = "reply_active"
+            self._cancel_false_interruption_timer()
+            reply.interrupt()
+
+        # these words were said before the reply: the turn they make is not a barge-in
+        self._clear_user_speech_interruption_context()
+        if restore_end is not None:
+            self._session._record_gate.lower_end(turn_id, restore_end)
+        return state
+
     def on_turn_released(self, turn_id: int) -> None:
         self._session._record_gate.release_turn(turn_id)
 
@@ -3180,6 +3230,8 @@ class AgentActivity(RecognitionHooks):
             self._session._record_gate.open_turn(info.turn_id)
 
         old_task = self._user_turn_completed_atask
+        if info.turn_id is not None:
+            self._turn_reply = None if info.skip_reply else (info.turn_id, None)
         self._user_turn_completed_atask = self._create_speech_task(
             self._user_turn_completed_task(old_task, info),
             name="AgentActivity._user_turn_completed_task",
@@ -3362,7 +3414,12 @@ class AgentActivity(RecognitionHooks):
                 input_details=InputDetails(modality="audio"),
             )
 
-        if self._user_turn_completed_atask != asyncio.current_task():
+        if info.turn_id is not None and self._turn_reply == (info.turn_id, None):
+            self._turn_reply = (info.turn_id, speech_handle)
+
+        if self._user_turn_completed_atask != asyncio.current_task() or (
+            info.turn_id is not None and info.turn_id == self._superseded_turn_id
+        ):
             # If a new user turn has already started, interrupt this one since it's now outdated
             # (We still create the SpeechHandle and the generate_reply coroutine, otherwise we may
             # lose data like the beginning of a user speech).
