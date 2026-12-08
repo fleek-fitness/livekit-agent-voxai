@@ -301,7 +301,6 @@ class AgentActivity(RecognitionHooks):
         self._user_turn_completed_atask: asyncio.Task[None] | None = None
         # the last committed reply turn and its reply, once there is one
         self._turn_reply: tuple[int, SpeechHandle | None] | None = None
-        self._superseded_turn_id: int | None = None
         self._last_scheduled_speech: SpeechHandle | None = None
         self._speech_tasks: list[asyncio.Task[Any]] = []
 
@@ -2966,10 +2965,27 @@ class AgentActivity(RecognitionHooks):
         No reply, no interruption and no end-of-turn work: the turn it belongs to was already
         answered, and its text is recorded with its own audio span right after that turn.
         """
+        self._record_late_final(
+            ev, turn_id=turn_id, span=span, restore_end=restore_end, answered=False
+        )
+
+    def _record_late_final(
+        self,
+        ev: stt.SpeechEvent,
+        *,
+        turn_id: int | None,
+        span: tuple[float, float],
+        restore_end: float | None,
+        answered: bool,
+    ) -> llm.ChatMessage | None:
+        """Add a late final to the history where it was spoken: right after its turn.
+
+        One that gets its own reply (`answered`) is an ordinary user message, not marked late.
+        """
         alt = ev.alternatives[0]
         transcript = alt.text.strip()
         if not transcript:
-            return
+            return None
         self._session._user_input_transcribed(
             UserInputTranscribedEvent(
                 language=alt.language,
@@ -2997,18 +3013,29 @@ class AgentActivity(RecognitionHooks):
             created_at=created_at,
             metrics=metrics,
         )
-        user_message.extra[LATE_FINAL_EXTRA_KEY] = True
+        if not answered:
+            user_message.extra[LATE_FINAL_EXTRA_KEY] = True
         self._agent._chat_ctx.insert(user_message)
         self._session._late_final_item_added(user_message, turn_id=turn_id)
+        return user_message
 
     def on_late_final_reanswer(
-        self, *, turn_id: int, restore_end: float | None, reply_heard: bool
+        self,
+        ev: stt.SpeechEvent,
+        *,
+        turn_id: int,
+        span: tuple[float, float],
+        restore_end: float | None,
+        reply_heard: bool,
     ) -> str | None:
-        """Stop the reply to `turn_id` because a late final of that turn is about to be answered.
+        """Answer a late final of `turn_id` once more, replacing the reply to that turn.
 
-        Returns the state the reply was in, or None when it must be left alone: the turn has no
-        reply, something newer than that reply was scheduled, it cannot be interrupted, or it
-        ended without any audio (there is no agent speech these words preceded).
+        The words are recorded right after their turn, so the history keeps the spoken order,
+        and the new reply is generated with them as the latest user input.
+
+        Returns the state the replaced reply was in, or None when the final must only be
+        recorded: the turn has no reply, something newer than that reply was scheduled, it
+        cannot be interrupted, or it was interrupted before producing any audio.
         """
         if (
             self._scheduling_paused
@@ -3016,35 +3043,90 @@ class AgentActivity(RecognitionHooks):
             or not isinstance(self.llm, llm.LLM)
             or self._turn_reply is None
             or self._turn_reply[0] != turn_id
+            or not ev.alternatives[0].text.strip()
         ):
             return None
 
         reply = self._turn_reply[1]
         if reply is None:
-            # still in on_user_turn_completed: the reply is stopped as soon as it exists
+            # still in on_user_turn_completed: the new reply task supersedes that one
             task = self._user_turn_completed_atask
             if task is None or task.done() or not self.allow_interruptions:
                 return None
-            self._superseded_turn_id = turn_id
             state = "reply_pending"
         elif reply is not self._last_scheduled_speech:
             return None
         elif reply.done() or reply.interrupted:
-            if not reply_heard:
+            # a reply that finished silently by itself (e.g. a tool that skips the turn) left
+            # the user unanswered; one that was cut off before any audio is left alone
+            if reply.interrupted and not reply_heard:
                 return None
             state = "reply_over"
         elif not reply.allow_interruptions:
             return None
         else:
             state = "reply_active"
+
+        message = self._record_late_final(
+            ev, turn_id=turn_id, span=span, restore_end=restore_end, answered=True
+        )
+        assert message is not None
+
+        self._turn_reply = None
+        self._cancel_preemptive_generation(reason="late_final_reanswer")
+        # these words were said before the reply: they are not a barge-in
+        self._clear_user_speech_interruption_context()
+        if reply is not None and state == "reply_active":
             self._cancel_false_interruption_timer()
             reply.interrupt()
-
-        # these words were said before the reply: the turn they make is not a barge-in
-        self._clear_user_speech_interruption_context()
-        if restore_end is not None:
-            self._session._record_gate.lower_end(turn_id, restore_end)
+        self._user_turn_completed_atask = self._create_speech_task(
+            self._late_final_reply_task(self._user_turn_completed_atask, message),
+            name="AgentActivity._late_final_reply_task",
+        )
         return state
+
+    @utils.log_exceptions(logger=logger)
+    async def _late_final_reply_task(
+        self, old_task: asyncio.Task[None] | None, message: llm.ChatMessage
+    ) -> None:
+        """Reply to a user message that is already in the history (see on_late_final_reanswer)."""
+        if old_task is not None:
+            await asyncio.wait({old_task})
+            if not old_task.cancelled():
+                old_task.result()
+
+        def _outdated() -> bool:
+            return (
+                self._user_turn_completed_atask != asyncio.current_task()
+                or self._scheduling_paused
+                or self._new_turns_blocked
+            )
+
+        await asyncio.gather(*self._interrupt_background_speeches(force=False))
+        if _outdated():
+            return
+
+        if (current_speech := self._current_speech) is not None:
+            if not current_speech.allow_interruptions:
+                return
+            await self._cancel_speech_pause(self._cancel_speech_pause_task)
+            await current_speech.interrupt()
+
+        chat_ctx = self._agent.chat_ctx.copy()
+        chat_ctx.items[:] = [item for item in chat_ctx.items if item.id != message.id]
+        try:
+            await self._agent.on_user_turn_completed(chat_ctx, new_message=message)
+        except StopResponse:
+            return
+        except Exception:
+            logger.exception("error occurred during on_user_turn_completed")
+            return
+        if _outdated():
+            return
+
+        # the history has it before the replaced reply; the model gets it as the latest input
+        chat_ctx.items.append(message.model_copy(update={"created_at": time.time()}))
+        self._generate_reply(chat_ctx=chat_ctx, input_details=InputDetails(modality="audio"))
 
     def on_turn_released(self, turn_id: int) -> None:
         self._session._record_gate.release_turn(turn_id)
@@ -3417,9 +3499,7 @@ class AgentActivity(RecognitionHooks):
         if info.turn_id is not None and self._turn_reply == (info.turn_id, None):
             self._turn_reply = (info.turn_id, speech_handle)
 
-        if self._user_turn_completed_atask != asyncio.current_task() or (
-            info.turn_id is not None and info.turn_id == self._superseded_turn_id
-        ):
+        if self._user_turn_completed_atask != asyncio.current_task():
             # If a new user turn has already started, interrupt this one since it's now outdated
             # (We still create the SpeechHandle and the generate_reply coroutine, otherwise we may
             # lose data like the beginning of a user speech).

@@ -612,18 +612,19 @@ def _answerable(ar: AudioRecognition) -> AudioRecognition:
 async def test_words_said_before_the_reply_are_answered_once() -> None:
     ar = _answerable(_recognition(aligned=False))
     ar._on_start_of_agent_speech(started_at=103.0)
-    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
-    assert (late, normal) == ([], 1)
+    ev = _final("삼사오륙", span=(101.5, 101.9))
+    late, normal = await _send(ar, ev)
+    assert (late, normal) == ([], 0)
     ar._hooks.on_late_final_reanswer.assert_called_once_with(
-        turn_id=5, restore_end=None, reply_heard=True
+        ev, turn_id=5, span=(101.5, 102.0), restore_end=None, reply_heard=True
     )
     # a second late final of the same turn is only recorded
     late, normal = await _send(ar, _final("입니다", span=(101.6, 101.95)))
-    assert ([t for t, _ in late], normal) == ([5], 1)
+    assert ([t for t, _ in late], normal) == ([5], 0)
     ar._hooks.on_late_final_reanswer.assert_called_once()
 
 
-@pytest.mark.parametrize("text", ["네", "네.", "번호는", "제 번호는?"])
+@pytest.mark.parametrize("text", ["네", "네.", "음...", "어, 아.", "음 네", "번호는", "제 번호는?"])
 async def test_ignore_words_and_already_committed_text_are_only_recorded(text: str) -> None:
     ar = _answerable(_recognition(aligned=False))
     late, normal = await _send(ar, _final(text, span=(101.5, 101.9)))
@@ -635,6 +636,32 @@ async def test_words_said_during_the_reply_are_only_recorded() -> None:
     ar = _answerable(_recognition(aligned=False))
     ar._on_start_of_agent_speech(started_at=101.7)
     late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
+    assert ([t for t, _ in late], normal) == ([5], 0)
+    ar._hooks.on_late_final_reanswer.assert_not_called()
+
+
+async def test_a_span_running_past_the_turn_audio_does_not_count_as_during_the_reply() -> None:
+    ar = _answerable(_recognition(aligned=False))
+    ar._on_start_of_agent_speech(started_at=102.3)
+    # the turn's audio ended at 102.0, before the reply; only the reported end is after it
+    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 103.5)))
+    assert (late, normal) == ([], 0)
+    ar._hooks.on_late_final_reanswer.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "sound",
+    [
+        {"_completed_vad_bursts": deque([(102.5, 103.0)])},
+        {"_active_vad_speech_started_at": 102.5},
+    ],
+)
+async def test_a_sound_begun_during_the_reply_keeps_the_record(sound: dict[str, Any]) -> None:
+    ar = _answerable(_recognition(aligned=False))
+    ar._on_start_of_agent_speech(started_at=102.3)
+    for name, value in sound.items():
+        setattr(ar, name, value)
+    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 102.6)))
     assert ([t for t, _ in late], normal) == ([5], 0)
     ar._hooks.on_late_final_reanswer.assert_not_called()
 
@@ -680,10 +707,11 @@ async def test_the_answered_final_is_not_held_behind_the_agent_speech() -> None:
         )
     )
     _, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
-    assert normal == 1
+    assert normal == 0
     assert not ar._transcript_buffer
     ar._on_end_of_agent_speech(ended_at=104.0)
-    assert ar._process_stt_event.call_count == 1
+    ar._process_stt_event.assert_not_called()
+    ar._hooks.on_late_final_reanswer.assert_called_once()
 
 
 FRONT, TAIL = "제 번호는", "삼사오륙입니다"
@@ -735,8 +763,10 @@ async def test_late_tail_interrupts_the_reply_and_gets_one_new_one(redeliver: bo
     [
         ("active", False, False, "reply_active"),
         ("done", False, True, "reply_over"),
-        # e.g. the model chose to stay silent: no agent speech followed the words
-        ("done", False, False, None),
+        # e.g. the model chose to stay silent: the user is still unanswered
+        ("done", False, False, "reply_over"),
+        # cut off before any audio
+        ("interrupted", False, False, None),
         ("active", True, True, None),
         ("uninterruptible", False, True, None),
     ],
@@ -744,8 +774,10 @@ async def test_late_tail_interrupts_the_reply_and_gets_one_new_one(redeliver: bo
 async def test_only_the_turns_own_latest_reply_is_replaced(
     reply: str, scheduled_after: bool, heard: bool, expected: str | None
 ) -> None:
-    handle = MagicMock(interrupted=False, allow_interruptions=reply != "uninterruptible")
-    handle.done.return_value = reply == "done"
+    handle = MagicMock(
+        interrupted=reply == "interrupted", allow_interruptions=reply != "uninterruptible"
+    )
+    handle.done.return_value = reply in ("done", "interrupted")
     activity = SimpleNamespace(
         _scheduling_paused=False,
         _new_turns_blocked=False,
@@ -753,13 +785,21 @@ async def test_only_the_turns_own_latest_reply_is_replaced(
         _turn_reply=(5, handle),
         _last_scheduled_speech=MagicMock() if scheduled_after else handle,
         _cancel_false_interruption_timer=MagicMock(),
+        _cancel_preemptive_generation=MagicMock(),
         _clear_user_speech_interruption_context=MagicMock(),
+        _record_late_final=MagicMock(),
+        _late_final_reply_task=MagicMock(),
+        _create_speech_task=MagicMock(),
+        _user_turn_completed_atask=None,
     )
     state = AgentActivity.on_late_final_reanswer(
         activity,  # type: ignore[arg-type]
+        _final("삼사오륙", span=(101.5, 101.9)),
+        span=(101.5, 101.9),
         turn_id=5,
         restore_end=None,
         reply_heard=heard,
     )
     assert state == expected
     assert handle.interrupt.called == (expected == "reply_active")
+    assert activity._create_speech_task.called == (expected is not None)
