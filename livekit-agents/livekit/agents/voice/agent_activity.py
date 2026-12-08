@@ -7,7 +7,7 @@ import heapq
 import json
 import string
 import time
-from collections.abc import AsyncGenerator, AsyncIterable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -190,6 +190,10 @@ DELAYED_INTERRUPTION_CONSUMED_EXTRA_KEY = "lk.delayed_interruption_consumed"
 # ChatMessage.extra key on a user message recorded from a final that reached the agent after the
 # turn its audio belongs to was committed
 LATE_FINAL_EXTRA_KEY = "lk.late_final"
+# how long a re-answer waits, once the user is quiet again, for the transcript of what they
+# started saying: for any transcript at all, and for the final of an interim one
+_NEWER_INPUT_TRANSCRIPT_WAIT = 1.0
+_NEWER_INPUT_INTERIM_WAIT = 3.0
 
 
 def _truncate_interruption_text(text: str | None, limit: int = 80) -> str | None:
@@ -3080,20 +3084,29 @@ class AgentActivity(RecognitionHooks):
             self._cancel_false_interruption_timer()
             reply.interrupt()
         self._user_turn_completed_atask = self._create_speech_task(
-            self._late_final_reply_task(self._user_turn_completed_atask, message),
+            self._late_final_reply_task(self._user_turn_completed_atask, message, reply),
             name="AgentActivity._late_final_reply_task",
         )
         return state
 
     @utils.log_exceptions(logger=logger)
     async def _late_final_reply_task(
-        self, old_task: asyncio.Task[None] | None, message: llm.ChatMessage
+        self,
+        old_task: asyncio.Task[None] | None,
+        message: llm.ChatMessage,
+        replaced: SpeechHandle | None,
     ) -> None:
-        """Reply to a user message that is already in the history (see on_late_final_reanswer)."""
+        """Reply to a user message that is already in the history (see on_late_final_reanswer).
+
+        `replaced` is the reply being replaced, None if the turn had not scheduled one yet. It is
+        the only speech this task interrupts.
+        """
         if old_task is not None:
             await asyncio.wait({old_task})
             if not old_task.cancelled():
                 old_task.result()
+
+        since = time.time()
 
         def _outdated() -> bool:
             return (
@@ -3102,15 +3115,18 @@ class AgentActivity(RecognitionHooks):
                 or self._new_turns_blocked
             )
 
+        if _outdated():
+            return
         await asyncio.gather(*self._interrupt_background_speeches(force=False))
         if _outdated():
             return
 
         if (current_speech := self._current_speech) is not None:
-            if not current_speech.allow_interruptions:
-                return
-            await self._cancel_speech_pause(self._cancel_speech_pause_task)
-            await current_speech.interrupt()
+            if current_speech is replaced:
+                await self._cancel_speech_pause(self._cancel_speech_pause_task)
+                await current_speech.interrupt()
+            elif replaced is not None:
+                return  # something newer than the replaced reply has the floor
 
         chat_ctx = self._agent.chat_ctx.copy()
         chat_ctx.items[:] = [item for item in chat_ctx.items if item.id != message.id]
@@ -3121,12 +3137,43 @@ class AgentActivity(RecognitionHooks):
         except Exception:
             logger.exception("error occurred during on_user_turn_completed")
             return
+        # the user may have started to say something newer while this task was waiting
+        await self._wait_for_newer_user_input(since, _outdated)
         if _outdated():
             return
 
         # the history has it before the replaced reply; the model gets it as the latest input
         chat_ctx.items.append(message.model_copy(update={"created_at": time.time()}))
         self._generate_reply(chat_ctx=chat_ctx, input_details=InputDetails(modality="audio"))
+
+    async def _wait_for_newer_user_input(self, since: float, outdated: Callable[[], bool]) -> None:
+        """Hold a reply while the user is saying something that may become a turn of its own.
+
+        A committed turn replaces the waiting reply task, which `outdated` reports. Sound that
+        does not become a turn (noise, a transcript that is not committed) lets the reply go on.
+        Only sound and interim transcripts newer than `since` count.
+        """
+        recognition = self._audio_recognition
+        if recognition is None:
+            return
+        quiet_since: float | None = None
+        heard = any(start >= since for start, _ in recognition._completed_vad_bursts or ())
+        while not outdated():
+            eou_task = recognition._end_of_turn_task
+            if recognition._speaking:
+                heard, quiet_since = True, None
+            elif eou_task is None or eou_task.done():
+                interim = (
+                    bool(recognition._audio_interim_transcript)
+                    and (recognition._audio_interim_received_at or 0.0) >= since
+                )
+                if not heard and not interim:
+                    return
+                quiet_since = quiet_since or time.monotonic()
+                limit = _NEWER_INPUT_INTERIM_WAIT if interim else _NEWER_INPUT_TRANSCRIPT_WAIT
+                if time.monotonic() - quiet_since >= limit:
+                    return
+            await asyncio.sleep(0.05)
 
     def on_turn_released(self, turn_id: int) -> None:
         self._session._record_gate.release_turn(turn_id)
