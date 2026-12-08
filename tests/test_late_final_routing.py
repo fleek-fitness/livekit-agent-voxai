@@ -7,6 +7,7 @@ directly here with the exact event orders the provider shapes produce.
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
@@ -14,10 +15,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from livekit.agents import Agent
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
+from livekit.agents.voice.agent_activity import LATE_FINAL_EXTRA_KEY, AgentActivity
 from livekit.agents.voice.audio_recognition import AudioRecognition, _ConfirmedTurn
+from livekit.agents.voice.io import PlaybackFinishedEvent
 from livekit.agents.voice.record_gate import RecordGate
 
+from .fake_llm import FakeLLM
+from .fake_session import FakeActions, create_session, run_session
+from .fake_stt import FakeFinal
 from .test_held_segment_turn_owner import _recognition
 
 pytestmark = pytest.mark.unit
@@ -590,3 +597,169 @@ async def test_exactly_the_margin_survives_float_subtraction_error() -> None:
     late, normal = await _send(ar, _final("번호", span=(19.42, 22.35)))
     assert [t for t, _ in late] == [4]
     assert normal == 0
+
+
+def _answerable(ar: AudioRecognition) -> AudioRecognition:
+    """Turn 5 is the last reply turn, nothing newer is pending and its reply can be replaced."""
+    _with_turn(ar)
+    ar._completed_vad_bursts = None
+    ar._confirmed_turns[5].text = "제 번호는"  # type: ignore[index]
+    ar._last_reply_turn_id = 5
+    ar._hooks.on_late_final_reanswer.return_value = "reply_active"
+    return ar
+
+
+async def test_words_said_before_the_reply_are_answered_once() -> None:
+    ar = _answerable(_recognition(aligned=False))
+    ar._on_start_of_agent_speech(started_at=103.0)
+    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
+    assert (late, normal) == ([], 1)
+    ar._hooks.on_late_final_reanswer.assert_called_once_with(
+        turn_id=5, restore_end=None, reply_heard=True
+    )
+    # a second late final of the same turn is only recorded
+    late, normal = await _send(ar, _final("입니다", span=(101.6, 101.95)))
+    assert ([t for t, _ in late], normal) == ([5], 1)
+    ar._hooks.on_late_final_reanswer.assert_called_once()
+
+
+@pytest.mark.parametrize("text", ["네", "네.", "번호는", "제 번호는?"])
+async def test_ignore_words_and_already_committed_text_are_only_recorded(text: str) -> None:
+    ar = _answerable(_recognition(aligned=False))
+    late, normal = await _send(ar, _final(text, span=(101.5, 101.9)))
+    assert ([t for t, _ in late], normal) == ([5], 0)
+    ar._hooks.on_late_final_reanswer.assert_not_called()
+
+
+async def test_words_said_during_the_reply_are_only_recorded() -> None:
+    ar = _answerable(_recognition(aligned=False))
+    ar._on_start_of_agent_speech(started_at=101.7)
+    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
+    assert ([t for t, _ in late], normal) == ([5], 0)
+    ar._hooks.on_late_final_reanswer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"_speaking": True},
+        {"_audio_transcript": "다른 질문"},
+        {"_completed_vad_bursts": deque([(130.0, 131.0)])},
+        {"_transcript_buffer": deque([_final("다른 질문", span="not_given")])},
+        # a newer turn was committed, e.g. its reply is playing now
+        {"_last_reply_turn_id": 6},
+    ],
+)
+async def test_a_newer_user_turn_keeps_the_late_final_record_only(state: dict[str, Any]) -> None:
+    ar = _answerable(_recognition(aligned=False))
+    for name, value in state.items():
+        setattr(ar, name, value)
+    audio_transcript = ar._audio_transcript
+    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
+    assert ([t for t, _ in late], normal) == ([5], 0)
+    assert ar._audio_transcript == audio_transcript
+    ar._hooks.on_late_final_reanswer.assert_not_called()
+
+
+async def test_a_reply_that_cannot_be_replaced_keeps_the_record() -> None:
+    ar = _answerable(_recognition(aligned=False))
+    ar._hooks.on_late_final_reanswer.return_value = None
+    late, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
+    assert ([t for t, _ in late], normal) == ([5], 0)
+    assert not ar._confirmed_turns[5].reanswered  # type: ignore[index]
+
+
+async def test_the_answered_final_is_not_held_behind_the_agent_speech() -> None:
+    ar = _answerable(_recognition(aligned=False))
+    ar._on_start_of_agent_speech(started_at=103.0)
+    ar._transcript_gate_active = True
+    ar._transcript_buffer.append(
+        SpeechEvent(
+            type=SpeechEventType.INTERIM_TRANSCRIPT,
+            alternatives=[SpeechData(language="ko", text="삼사")],
+        )
+    )
+    _, normal = await _send(ar, _final("삼사오륙", span=(101.5, 101.9)))
+    assert normal == 1
+    assert not ar._transcript_buffer
+    ar._on_end_of_agent_speech(ended_at=104.0)
+    assert ar._process_stt_event.call_count == 1
+
+
+FRONT, TAIL = "제 번호는", "삼사오륙입니다"
+FIRST_REPLY, SECOND_REPLY = "번호를 말씀해 주세요.", "확인했습니다."
+
+
+@pytest.mark.parametrize("redeliver", [False, True])
+async def test_late_tail_interrupts_the_reply_and_gets_one_new_one(redeliver: bool) -> None:
+    actions = FakeActions()
+    tail = FakeFinal(text=TAIL, start_time=1.3, end_time=2.0, arrive_at=4.5)
+    extras = [tail, tail.model_copy(update={"arrive_at": 7.0})] if redeliver else [tail]
+    actions.add_user_speech(
+        0.5, 2.0, FRONT, span="given", main_end=1.2, main_arrive_at=1.5, extra_finals=extras
+    )
+    actions.add_llm(FIRST_REPLY, input=FRONT)
+    actions.add_tts(10.0, input=FIRST_REPLY)
+    actions.add_llm(SECOND_REPLY, input=TAIL)
+    actions.add_tts(2.0, input=SECOND_REPLY)
+
+    session = create_session(actions, extra_kwargs={"interruption_ignore_words": ["네"]})
+    model_inputs: list[list[str]] = []
+    playbacks: list[PlaybackFinishedEvent] = []
+
+    class _Agent(Agent):
+        def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> Any:
+            model_inputs.append(
+                [i.text_content for i in chat_ctx.items if getattr(i, "role", None) == "user"]
+            )
+            return Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+
+    agent = _Agent(instructions="test")
+    session.output.audio.on("playback_finished", playbacks.append)  # type: ignore[union-attr]
+    await asyncio.wait_for(run_session(session, agent, drain_delay=6.0), timeout=40.0)
+
+    assert [p.interrupted for p in playbacks] == [True, False]
+    assert model_inputs[-1] == [FRONT, TAIL]
+    users = [m for m in session.history.messages() if m.role == "user"]
+    assert [m.text_content for m in users[:2]] == [FRONT, TAIL]
+    assert LATE_FINAL_EXTRA_KEY not in users[1].extra
+    # a redelivered copy is only recorded and starts no third reply
+    assert [bool(m.extra.get(LATE_FINAL_EXTRA_KEY)) for m in users[2:]] == [True] * redeliver
+    replies = [m for m in session.history.messages() if m.role == "assistant"]
+    assert [m.interrupted for m in replies] == [True, False]
+    assert replies[1].text_content == SECOND_REPLY
+
+
+@pytest.mark.parametrize(
+    ("reply", "scheduled_after", "heard", "expected"),
+    [
+        ("active", False, False, "reply_active"),
+        ("done", False, True, "reply_over"),
+        # e.g. the model chose to stay silent: no agent speech followed the words
+        ("done", False, False, None),
+        ("active", True, True, None),
+        ("uninterruptible", False, True, None),
+    ],
+)
+async def test_only_the_turns_own_latest_reply_is_replaced(
+    reply: str, scheduled_after: bool, heard: bool, expected: str | None
+) -> None:
+    handle = MagicMock(interrupted=False, allow_interruptions=reply != "uninterruptible")
+    handle.done.return_value = reply == "done"
+    activity = SimpleNamespace(
+        _scheduling_paused=False,
+        _new_turns_blocked=False,
+        llm=FakeLLM(),
+        _turn_reply=(5, handle),
+        _last_scheduled_speech=MagicMock() if scheduled_after else handle,
+        _cancel_false_interruption_timer=MagicMock(),
+        _clear_user_speech_interruption_context=MagicMock(),
+    )
+    state = AgentActivity.on_late_final_reanswer(
+        activity,  # type: ignore[arg-type]
+        turn_id=5,
+        restore_end=None,
+        reply_heard=heard,
+    )
+    assert state == expected
+    assert handle.interrupt.called == (expected == "reply_active")

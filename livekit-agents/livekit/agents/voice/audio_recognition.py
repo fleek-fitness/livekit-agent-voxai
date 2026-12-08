@@ -344,6 +344,9 @@ class RecognitionHooks(Protocol):
         span: tuple[float, float],
         restore_end: float | None = None,
     ) -> None: ...
+    def on_late_final_reanswer(
+        self, *, turn_id: int, restore_end: float | None, reply_heard: bool
+    ) -> str | None: ...
     def on_turn_released(self, turn_id: int) -> None: ...
     def on_empty_vad_segment_retired(self, start: float) -> None: ...
     def on_end_of_turn(self, info: _EndOfTurnInfo) -> bool: ...
@@ -369,6 +372,12 @@ class _ConfirmedTurn:
     """End of the turn's last final as the provider reported it, when the message end was stretched."""
     stretched_end: float | None = None
     """The stretched end the message was given (None when the end was not stretched)."""
+    text: str = ""
+    """The transcript the turn was committed with."""
+    reply_started_at: float | None = None
+    """When agent audio first started after the turn was committed."""
+    reanswered: bool = False
+    """A late final of this turn has already been given a reply of its own."""
 
 
 _MAX_CONFIRMED_TURNS = 16
@@ -485,6 +494,8 @@ class AudioRecognition:
     # Keep recent VAD bounds until STT confirms which burst supplied the first text.
     _vad_finalize_start: float | None = None
     _confirmed_turns: dict[int, _ConfirmedTurn] | None = None
+    _last_reply_turn_id: int | None = None
+    _reanswer_pending_event: bool = False
     _next_turn_id: int = 0
     _turn_final_spans: list[tuple[float, float]] | None = None
     _stt_watermark: float | None = None
@@ -862,6 +873,9 @@ class AudioRecognition:
         # now overlaps this speech
         self._agent_overlap_segment_unfinalized = False
         self._vad_segment_overlaps_agent = self._active_vad_speech_started_at is not None
+        for turn in (self._confirmed_turns or {}).values():
+            if turn.reply_started_at is None:
+                turn.reply_started_at = started_at
         self._final_since_agent_overlap_segment = False
         self._endpointing.on_start_of_agent_speech(started_at=started_at)
 
@@ -1735,6 +1749,8 @@ class AudioRecognition:
             and self._consume_late_final(ev)
         ):
             return
+        # a late final that gets a reply of its own is never held behind the agent's speech
+        reanswer, self._reanswer_pending_event = self._reanswer_pending_event, False
 
         if (
             ev.speech_end_time is None
@@ -1779,7 +1795,11 @@ class AudioRecognition:
             if self._agent_speaking and not self._transcript_gate_active:
                 self._hooks.interruption_by_audio_activity_enabled = True
 
-        if ev.type != stt.SpeechEventType.RECOGNITION_USAGE and self._transcript_gate_active:
+        if (
+            ev.type != stt.SpeechEventType.RECOGNITION_USAGE
+            and self._transcript_gate_active
+            and not reanswer
+        ):
             segment = self._held_segments.attribute(ev, speaking=self._speaking)
             # Unaligned providers may omit wall-clock timestamps. Take the VAD timing of the
             # ended segment the final was attributed to.
@@ -2109,9 +2129,11 @@ class AudioRecognition:
     def _consume_late_final(self, ev: stt.SpeechEvent) -> bool:
         """Record a final whose audio belongs to an already committed turn, as its own message.
 
-        It never touches the pending turn: no transcript, held segment, late-ack state, end-of-turn
-        timer or interruption is involved. A final whose audio cannot be tied to a committed turn
-        or to a position before the pending turn is left to the normal path.
+        The one exception is words the reply to that turn was made without (see
+        `_reanswer_skip_reason`): they are left to the normal path so they get a reply.
+        Otherwise it never touches the pending turn: no transcript, held segment, late-ack
+        state, end-of-turn timer or interruption is involved. A final whose audio cannot be tied
+        to a committed turn or to a position before the pending turn is left to the normal path.
         """
         span = ev.transcript_span
         turns = list(self._confirmed_turns.values()) if self._confirmed_turns else []
@@ -2180,14 +2202,6 @@ class AudioRecognition:
         # same end rule as a committed turn: the segments of its own turn, else the pending ones
         pool = owner.segments if owner is not None else list(self._completed_vad_bursts or ())
         own_span = _extend_span_end(own_span, pool)
-        logger.info(
-            "late final recorded as its own message",
-            extra={
-                "turn_id": owner.turn_id if owner else None,
-                "span": own_span,
-                "overflow": round(overflow, 3) if overflow is not None else None,
-            },
-        )
         restore_end: float | None = None
         if (
             owner is not None
@@ -2198,6 +2212,44 @@ class AudioRecognition:
             # the turn's message end was stretched over this late final's audio: take it back
             restore_end = max(owner.original_end, own_span[0])
             owner.stretched_end = restore_end if restore_end > owner.original_end else None
+
+        skipped = self._reanswer_skip_reason(ev.alternatives[0].text, owner, own_span)
+        if skipped is None and owner is not None:
+            reply_state = self._hooks.on_late_final_reanswer(
+                turn_id=owner.turn_id,
+                restore_end=restore_end,
+                reply_heard=owner.reply_started_at is not None,
+            )
+            if reply_state is not None:
+                owner.reanswered = True
+                self._reanswer_pending_event = True
+                # interims held during the reply are earlier versions of these words
+                kept: deque[stt.SpeechEvent] = deque()
+                for held in self._transcript_buffer:
+                    if held.type in (
+                        stt.SpeechEventType.INTERIM_TRANSCRIPT,
+                        stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
+                    ):
+                        self._held_segments.release(held)
+                    else:
+                        kept.append(held)
+                self._transcript_buffer = kept
+                logger.info(
+                    "late final routed as re-answer",
+                    extra={"turn_id": owner.turn_id, "span": own_span, "reason": reply_state},
+                )
+                return False
+            skipped = "reply_not_replaceable"
+
+        logger.info(
+            "late final recorded as its own message",
+            extra={
+                "turn_id": owner.turn_id if owner else None,
+                "span": own_span,
+                "overflow": round(overflow, 3) if overflow is not None else None,
+                "reanswer_skipped": skipped,
+            },
+        )
         self._hooks.on_late_final(
             ev,
             turn_id=owner.turn_id if owner is not None else None,
@@ -2205,6 +2257,43 @@ class AudioRecognition:
             restore_end=restore_end,
         )
         return True
+
+    def _reanswer_skip_reason(
+        self, transcript: str, owner: _ConfirmedTurn | None, span: tuple[float, float]
+    ) -> str | None:
+        """Why a late final must not be answered again; None when it may be."""
+        if owner is None:
+            return "no_owner_turn"
+        if not self._vad_base_turn_detection:
+            return "turn_detection"
+        if owner.turn_id != self._last_reply_turn_id:
+            return "newer_turn"
+        if owner.reanswered:
+            return "already_reanswered"
+        if (
+            self._speaking
+            or self._active_vad_speech_started_at is not None
+            or self._audio_transcript
+            or any(burst[0] >= owner.end for burst in self._completed_vad_bursts or ())
+            or any(
+                held.type == stt.SpeechEventType.FINAL_TRANSCRIPT
+                for held in self._transcript_buffer
+            )
+        ):
+            return "user_turn_pending"
+        if owner.reply_started_at is not None and span[1] > owner.reply_started_at:
+            return "spoken_during_reply"
+        if matches_ignore_words_exactly(
+            transcript, self._session.options.interruption_ignore_words
+        ):
+            return "ignore_words"
+        words, committed = (
+            _normalize_preflight_transcript(text).replace("?", "").replace("\uff1f", "")
+            for text in (transcript, owner.text)
+        )
+        if words in committed:
+            return "already_in_turn"
+        return None
 
     def _on_finalized_until(self, until: float) -> None:
         if self._stt_watermark is None or until > self._stt_watermark:
@@ -2227,7 +2316,10 @@ class AudioRecognition:
     ) -> None:
         """Remember a committed reply turn while a final of its audio may still arrive."""
         turn_id = info.turn_id
-        if turn_id is None or not info.normal_turn or not is_given(info.transcript_span):
+        if turn_id is None or not info.normal_turn:
+            return
+        self._last_reply_turn_id = turn_id
+        if not is_given(info.transcript_span):
             return
         segments = bursts or final_spans
         if not segments:
@@ -2256,6 +2348,7 @@ class AudioRecognition:
             end,
             original_end=original_end if stretched else None,
             stretched_end=info.transcript_span[1] if stretched else None,  # type: ignore[index]
+            text=info.new_transcript,
         )
 
     # endregion

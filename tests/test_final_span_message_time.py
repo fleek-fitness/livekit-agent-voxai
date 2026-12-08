@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from livekit.agents import Agent
-from livekit.agents.voice.agent_activity import LATE_FINAL_EXTRA_KEY
+from livekit.agents.voice.agent_activity import LATE_FINAL_EXTRA_KEY, AgentActivity
 from livekit.agents.voice.events import ConversationItemAddedEvent
 
 from .fake_session import FakeActions, create_session, run_session
@@ -276,6 +276,29 @@ def _late_final_actions(
     return actions
 
 
+@pytest.fixture
+def record_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reply cannot be replaced, so a late final takes the record path."""
+    monkeypatch.setattr(AgentActivity, "on_late_final_reanswer", lambda *_, **__: None)
+
+
+@pytest.mark.parametrize("shape", ["soniox_auto", "soniox_manual", "rtzr", "rtzrx"])
+async def test_late_final_said_before_the_reply_replaces_it(shape: str) -> None:
+    run = await _run(
+        _late_final_actions(shape),
+        until=lambda r: any(u.text_content == "없습니다" for u in r.users()),
+        settle=2.0,
+    )
+
+    late = [u for u in run.users() if u.text_content == "없습니다"]
+    assert len(late) == 1
+    assert LATE_FINAL_EXTRA_KEY not in late[0].extra
+    assert [m.interrupted for m in _assistants(run) if REPLY.startswith(m.text_content or "-")] == [
+        True
+    ]
+
+
+@pytest.mark.usefixtures("record_only")
 @pytest.mark.parametrize("shape", ["soniox_auto", "soniox_manual", "rtzr", "rtzrx"])
 async def test_late_final_is_recorded_once_in_its_own_turn(shape: str) -> None:
     run = await _run(
@@ -312,6 +335,7 @@ async def test_late_final_is_recorded_once_in_its_own_turn(shape: str) -> None:
     assert chat.index(("user", "없습니다")) < chat.index(("assistant", REPLY))
 
 
+@pytest.mark.usefixtures("record_only")
 async def test_late_final_after_the_hold_is_recorded_where_it_arrives() -> None:
     run = await _run(
         _late_final_actions("soniox_manual", late_delay=LATE_AFTER_HOLD),
