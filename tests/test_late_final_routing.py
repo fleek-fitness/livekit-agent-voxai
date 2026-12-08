@@ -8,19 +8,22 @@ directly here with the exact event orders the provider shapes produce.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from livekit.agents import Agent
+from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 from livekit.agents.voice.agent_activity import LATE_FINAL_EXTRA_KEY, AgentActivity
 from livekit.agents.voice.audio_recognition import AudioRecognition, _ConfirmedTurn
 from livekit.agents.voice.io import PlaybackFinishedEvent
 from livekit.agents.voice.record_gate import RecordGate
+from livekit.agents.voice.transcription.synchronizer import _SyncedAudioOutput
 
 from .fake_llm import FakeLLM
 from .fake_session import FakeActions, create_session, run_session
@@ -803,3 +806,124 @@ async def test_only_the_turns_own_latest_reply_is_replaced(
     assert state == expected
     assert handle.interrupt.called == (expected == "reply_active")
     assert activity._create_speech_task.called == (expected is not None)
+
+
+NEWER, NEWER_REPLY = "아니 잠깐만요", "네, 말씀하세요."
+
+
+def _held_reanswer(newer_end: float) -> tuple[Any, Any, list[str], asyncio.Event]:
+    """A re-answer whose on_user_turn_completed returns only once the user is speaking again."""
+    actions = FakeActions()
+    tail = FakeFinal(text=TAIL, start_time=1.3, end_time=2.0, arrive_at=4.5)
+    actions.add_user_speech(
+        0.5, 2.0, FRONT, span="given", main_end=1.2, main_arrive_at=1.5, extra_finals=[tail]
+    )
+    actions.add_user_speech(6.0, newer_end, NEWER, span="given")
+    actions.add_llm(FIRST_REPLY, input=FRONT)
+    actions.add_tts(1.0, input=FIRST_REPLY)
+    actions.add_llm(SECOND_REPLY, input=TAIL)
+    actions.add_tts(2.0, input=SECOND_REPLY)
+    actions.add_llm(NEWER_REPLY, input=NEWER)
+    actions.add_tts(1.0, input=NEWER_REPLY)
+
+    session = create_session(actions, extra_kwargs={"interruption_ignore_words": ["네"]})
+    model_inputs: list[str] = []
+    released = asyncio.Event()
+
+    class _Agent(Agent):
+        async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+            if new_message.text_content == TAIL:
+                while session.user_state != "speaking":
+                    await asyncio.sleep(0.05)
+                released.set()
+
+        def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> Any:
+            users = [i for i in chat_ctx.items if getattr(i, "role", None) == "user"]
+            model_inputs.append(users[-1].text_content)
+            return Agent.default.llm_node(self, chat_ctx, tools, model_settings)
+
+    return session, _Agent(instructions="test"), model_inputs, released
+
+
+async def test_newer_speech_during_the_reanswer_hook_gets_the_only_reply() -> None:
+    session, agent, model_inputs, released = _held_reanswer(newer_end=8.0)
+    playbacks: list[PlaybackFinishedEvent] = []
+    session.output.audio.on("playback_finished", playbacks.append)
+    await asyncio.wait_for(run_session(session, agent, drain_delay=5.0), timeout=40.0)
+
+    assert released.is_set()
+    assert model_inputs == [FRONT, NEWER]
+    assert len(playbacks) == 2
+    replies = [m.text_content for m in session.history.messages() if m.role == "assistant"]
+    assert replies == [FIRST_REPLY, NEWER_REPLY]
+    users = [m.text_content for m in session.history.messages() if m.role == "user"]
+    assert users == [FRONT, TAIL, NEWER]
+
+
+async def test_session_closes_while_a_reanswer_waits_for_newer_speech() -> None:
+    session, agent, model_inputs, released = _held_reanswer(newer_end=40.0)
+    synced = session.output.audio
+    assert isinstance(synced, _SyncedAudioOutput)
+    run = asyncio.create_task(run_session(session, agent, drain_delay=60.0))
+    try:
+        await asyncio.wait_for(released.wait(), timeout=20.0)
+        await asyncio.sleep(0.3)
+        assert session.user_state == "speaking"
+        activity = session._activity
+        assert activity is not None
+        task = activity._user_turn_completed_atask
+        assert task is not None and not task.done()
+
+        await asyncio.wait_for(session.aclose(), timeout=10.0)
+        assert task.done()
+        assert model_inputs == [FRONT]
+    finally:
+        run.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await run
+        # run_session was cancelled before its own teardown of the transcript synchronizer
+        await synced._synchronizer.aclose()
+
+
+@pytest.mark.parametrize("own", [True, False])
+async def test_the_reanswer_interrupts_only_the_reply_it_replaces(own: bool) -> None:
+    replaced = MagicMock()
+    current = replaced if own else MagicMock()
+    current.interrupt = AsyncMock()
+    agent = SimpleNamespace(chat_ctx=ChatContext.empty(), on_user_turn_completed=AsyncMock())
+    activity = SimpleNamespace(
+        _scheduling_paused=False,
+        _new_turns_blocked=False,
+        _user_turn_completed_atask=asyncio.current_task(),
+        _interrupt_background_speeches=MagicMock(return_value=[]),
+        _current_speech=current,
+        _cancel_speech_pause=AsyncMock(),
+        _cancel_speech_pause_task=None,
+        _agent=agent,
+        _wait_for_newer_user_input=AsyncMock(),
+        _generate_reply=MagicMock(),
+    )
+    await AgentActivity._late_final_reply_task(
+        activity,  # type: ignore[arg-type]
+        None,
+        ChatMessage(role="user", content=[TAIL]),
+        replaced,
+    )
+    assert current.interrupt.await_count == int(own)
+    assert activity._generate_reply.call_count == int(own)
+
+
+async def test_an_outdated_reanswer_leaves_background_speech_alone() -> None:
+    activity = SimpleNamespace(
+        _scheduling_paused=False,
+        _new_turns_blocked=False,
+        _user_turn_completed_atask=None,
+        _interrupt_background_speeches=MagicMock(),
+    )
+    await AgentActivity._late_final_reply_task(
+        activity,  # type: ignore[arg-type]
+        None,
+        ChatMessage(role="user", content=[TAIL]),
+        None,
+    )
+    activity._interrupt_background_speeches.assert_not_called()
