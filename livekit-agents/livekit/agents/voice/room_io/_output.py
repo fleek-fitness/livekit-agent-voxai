@@ -149,7 +149,9 @@ class _ParticipantAudioOutput(io.AudioOutput):
         await self._audio_source.aclose()
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
-        await self._subscribed_fut
+        # voxai: a speech cancelled while it waits here must not cancel the future itself:
+        # every later frame of the call would be cancelled with it, unheard.
+        await asyncio.shield(self._subscribed_fut)
 
         await super().capture_frame(frame)
 
