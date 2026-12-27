@@ -144,15 +144,43 @@ async def test_a_call_can_be_answered_with_nothing_to_hear(make_output) -> None:
 
 
 async def test_a_call_that_ends_while_it_is_answered_leaves_nothing_running(make_output) -> None:
+    """Whoever waits for the answer waits from the start: the track may never get through."""
     room = _Room()  # nobody ever subscribes
-    out = make_output(room, publish_with_first_frame=True)
+    waits: list[asyncio.Task[None] | None] = []
+
+    async def answered() -> None:
+        waits.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    out = make_output(room, publish_with_first_frame=True, ready_to_play=answered)
     await out.start()
     out.publish()
     await asyncio.sleep(0.01)
+    [waiting] = waits
+    assert waiting is not None and not waiting.done()
 
     await asyncio.wait_for(out.aclose(), 1)
+    await asyncio.sleep(0)
 
     assert out._publish_task is not None and out._publish_task.cancelled()
+    assert waiting.cancelled()
+
+
+async def test_nothing_is_played_to_a_call_that_is_active_but_does_not_listen_yet(
+    make_output,
+) -> None:
+    room, active = _Room(), asyncio.Event()
+    active.set()
+    out = make_output(room, publish_with_first_frame=True, ready_to_play=active.wait)
+    await out.start()
+
+    greeting = asyncio.create_task(out.capture_frame(_frame()))
+    await asyncio.sleep(0.01)
+    assert not greeting.done() and not out._audio_source.captured
+
+    room.subscribe.set()
+    await asyncio.wait_for(greeting, 1)
+    await out.aclose()
 
 
 async def test_other_calls_publish_at_the_start(make_output) -> None:

@@ -130,13 +130,19 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
     async def _publish_track(self) -> None:
         async with self._lock:
-            track = rtc.LocalAudioTrack.create_audio_track(self._track_name, self._audio_source)
-            self._publication = await self._room.local_participant.publish_track(
-                track, self._publish_options
-            )
-            await self._publication.wait_for_subscription()
-            if self._ready_to_play is not None:
-                await self._ready_to_play()
+            # voxai: started first, so that it can give up on a publication that never gets through
+            ready = asyncio.ensure_future(self._ready_to_play()) if self._ready_to_play else None
+            try:
+                track = rtc.LocalAudioTrack.create_audio_track(self._track_name, self._audio_source)
+                self._publication = await self._room.local_participant.publish_track(
+                    track, self._publish_options
+                )
+                await self._publication.wait_for_subscription()
+                if ready is not None:
+                    await ready
+            finally:
+                if ready is not None:
+                    ready.cancel()
             if not self._subscribed_fut.done():
                 self._subscribed_fut.set_result(None)
 
