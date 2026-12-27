@@ -5,6 +5,7 @@ import json
 import math
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from typing import NamedTuple
 
 from google.protobuf.json_format import MessageToDict
@@ -53,6 +54,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
         fade_out_ms: int = 0,
         prebuffer_ms: int = 0,
         reprime_ms: int = 0,
+        publish_with_first_frame: bool = False,
+        ready_to_play: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         super().__init__(
             label="RoomIO",
@@ -67,6 +70,11 @@ class _ParticipantAudioOutput(io.AudioOutput):
         self._publish_options = track_publish_options
         self._publication: rtc.LocalTrackPublication | None = None
         self._subscribed_fut = asyncio.Future[None]()
+
+        # voxai: see AudioOutputOptions
+        self._publish_with_first_frame = publish_with_first_frame
+        self._ready_to_play = ready_to_play
+        self._publish_task: asyncio.Task[None] | None = None
 
         self._audio_buf = utils.aio.Chan[rtc.AudioFrame]()
         self._audio_bstream = utils.audio.AudioByteStream(
@@ -127,6 +135,8 @@ class _ParticipantAudioOutput(io.AudioOutput):
                 track, self._publish_options
             )
             await self._publication.wait_for_subscription()
+            if self._ready_to_play is not None:
+                await self._ready_to_play()
             if not self._subscribed_fut.done():
                 self._subscribed_fut.set_result(None)
 
@@ -136,9 +146,18 @@ class _ParticipantAudioOutput(io.AudioOutput):
 
     async def start(self) -> None:
         self._forwarding_task = asyncio.create_task(self._forward_audio())
-        await self._publish_track()
+        if not self._publish_with_first_frame:
+            await self._publish_track()
+
+    def publish(self) -> None:
+        """voxai: publish a track that waits for the first frame now. Only the first call counts."""
+        if self._publish_with_first_frame and self._publish_task is None:
+            publish = utils.log_exceptions(logger=logger)(self._publish_track)
+            self._publish_task = asyncio.create_task(publish())
 
     async def aclose(self) -> None:
+        if self._publish_task:
+            await utils.aio.cancel_and_wait(self._publish_task)
         if self._bstream_flush_timer:
             self._bstream_flush_timer.cancel()
         if self._flush_task:
@@ -149,6 +168,7 @@ class _ParticipantAudioOutput(io.AudioOutput):
         await self._audio_source.aclose()
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        self.publish()
         # voxai: a speech cancelled while it waits here must not cancel the future itself:
         # every later frame of the call would be cancelled with it, unheard.
         await asyncio.shield(self._subscribed_fut)

@@ -148,6 +148,8 @@ class RoomIO:
                 fade_out_ms=output_audio_options.fade_out_ms,
                 prebuffer_ms=output_audio_options.prebuffer_ms,
                 reprime_ms=output_audio_options.reprime_ms,
+                publish_with_first_frame=output_audio_options.publish_with_first_frame,
+                ready_to_play=output_audio_options.ready_to_play,
             )
 
         output_text_options = self._options.get_text_output_options()
@@ -302,6 +304,14 @@ class RoomIO:
         if self._audio_output:
             return self._audio_output.subscribed
         return None
+
+    def publish_audio(self) -> None:
+        """voxai: publish the agent's track now, with nothing to play yet.
+
+        Does something only with ``AudioOutputOptions.publish_with_first_frame``, and once.
+        """
+        if self._audio_output:
+            self._audio_output.publish()
 
     def set_participant(self, participant_identity: str | None) -> None:
         """Switch audio and video streams to specified participant"""

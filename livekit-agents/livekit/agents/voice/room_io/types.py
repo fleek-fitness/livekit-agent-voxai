@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -99,6 +99,12 @@ class AudioOutputOptions:
     reprime_ms: int = 0
     """voxai: collect this much audio after the playout queue runs dry mid-answer.
     0 (default) plays the next frame as soon as it arrives."""
+    publish_with_first_frame: bool = False
+    """voxai: publish the track once there is something to play, or on `RoomIO.publish_audio()`,
+    instead of at the start. The publication answers a SIP inbound call: it rings until then."""
+    ready_to_play: Callable[[], Awaitable[object]] | None = None
+    """voxai: awaited once after the subscription, before the first frame is let through.
+    What is played before a SIP call is active is not heard."""
 
 
 @dataclass
