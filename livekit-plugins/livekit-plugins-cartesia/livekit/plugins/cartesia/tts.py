@@ -18,8 +18,10 @@ import asyncio
 import base64
 import json
 import os
+import time
 import weakref
 from collections import deque
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -58,6 +60,8 @@ from .models import (
     TTSVoiceSpeed,
     _is_sonic_3,
 )
+
+MAX_SESSION_DURATION = 300.0
 
 
 @dataclass
@@ -168,7 +172,7 @@ class TTS(tts.TTS):
         self._pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
-            max_session_duration=300,
+            max_session_duration=MAX_SESSION_DURATION,
             mark_refreshed_on_get=True,
         )
         self._streams = weakref.WeakSet[SynthesizeStream]()
@@ -254,6 +258,40 @@ class TTS(tts.TTS):
 
     def prewarm(self) -> None:
         self._pool.prewarm()
+
+    def _has_open_connection(self) -> bool:
+        """Whether a connection can be used right now. One that sat too long is dropped."""
+        pool, now = self._pool, time.time()
+        for ws in list(pool._available):
+            if now - pool._connections[ws] > MAX_SESSION_DURATION:
+                pool.remove(ws)
+        return bool(pool._available)
+
+    def _opening_connection(self) -> set[asyncio.Task[None]]:
+        """Open a connection if there is none. The task that is doing so, if any."""
+        self._pool.prewarm()
+        task = self._pool._prewarm_task() if self._pool._prewarm_task else None
+        return {task} if task is not None else set()
+
+    async def _request_audio(
+        self, opts: _TTSOptions, text: str, *, timeout: float
+    ) -> AsyncGenerator[bytes, None]:
+        json = _to_cartesia_options(opts, streaming=False)
+        json["transcript"] = text
+
+        async with self._ensure_session().post(
+            opts.get_http_url("/tts/bytes"),
+            headers={
+                API_AUTH_HEADER: opts.api_key,
+                API_VERSION_HEADER: opts.api_version,
+                "User-Agent": USER_AGENT,
+            },
+            json=json,
+            timeout=aiohttp.ClientTimeout(total=30, sock_connect=timeout, sock_read=timeout),
+        ) as resp:
+            resp.raise_for_status()
+            async for data in resp.content.iter_any():
+                yield data
 
     def update_options(
         self,
@@ -367,33 +405,19 @@ class ChunkedStream(tts.ChunkedStream):
         self._opts = replace(tts._opts)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        json = _to_cartesia_options(self._opts, streaming=False)
-        json["transcript"] = self._input_text
-
+        output_emitter.initialize(
+            request_id=utils.shortuuid(),
+            sample_rate=self._opts.sample_rate,
+            num_channels=1,
+            mime_type="audio/pcm",
+        )
         try:
-            async with self._tts._ensure_session().post(
-                self._opts.get_http_url("/tts/bytes"),
-                headers={
-                    API_AUTH_HEADER: self._opts.api_key,
-                    API_VERSION_HEADER: self._opts.api_version,
-                    "User-Agent": USER_AGENT,
-                },
-                json=json,
-                timeout=aiohttp.ClientTimeout(total=30, sock_connect=self._conn_options.timeout),
-            ) as resp:
-                resp.raise_for_status()
+            async for data in self._tts._request_audio(
+                self._opts, self._input_text, timeout=self._conn_options.timeout
+            ):
+                output_emitter.push(data)
 
-                output_emitter.initialize(
-                    request_id=utils.shortuuid(),
-                    sample_rate=self._opts.sample_rate,
-                    num_channels=1,
-                    mime_type="audio/pcm",
-                )
-
-                async for data, _ in resp.content.iter_chunks():
-                    output_emitter.push(data)
-
-                output_emitter.flush()
+            output_emitter.flush()
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientResponseError as e:
@@ -431,12 +455,14 @@ class SynthesizeStream(tts.SynthesizeStream):
             )
 
         async def _sentence_stream_task(
-            ws: aiohttp.ClientWebSocketResponse, cartesia_context_id: str
+            ws: aiohttp.ClientWebSocketResponse,
+            cartesia_context_id: str,
+            ev: tokenize.TokenData | None,
         ) -> None:
             base_pkt = _to_cartesia_options(self._opts, streaming=True)
             if flush_on_chunk is True:
                 base_pkt["max_buffer_delay_ms"] = 0
-            async for ev in sent_tokenizer_stream:
+            while ev is not None:
                 token_pkt = base_pkt.copy()
                 token_pkt["context_id"] = cartesia_context_id
                 token_pkt["transcript"] = ev.token + " "
@@ -445,6 +471,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 self._mark_started()
                 await ws.send_str(json.dumps(token_pkt))
                 input_sent_event.set()
+                ev = await anext(sent_tokenizer_stream, None)
 
             end_pkt = base_pkt.copy()
             end_pkt["context_id"] = cartesia_context_id
@@ -464,7 +491,6 @@ class SynthesizeStream(tts.SynthesizeStream):
             sent_tokenizer_stream.end_input()
 
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse, cartesia_context_id: str) -> None:
-            current_segment_id: str | None = None
             await input_sent_event.wait()
             skip_aligning = False
             while True:
@@ -495,8 +521,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 # previous context; ignore messages tagged with another context id.
                 if segment_id is not None and segment_id != cartesia_context_id:
                     continue
-                if current_segment_id is None:
-                    current_segment_id = segment_id
+                if output_emitter.num_segments == 0:
                     output_emitter.start_segment(segment_id=segment_id)
                 if data.get("data"):
                     b64data = base64.b64decode(data["data"])
@@ -531,7 +556,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                                 skip_aligning = True
 
                         output_emitter.push_timed_transcript(
-                            TimedString(text=word, start_time=start, end_time=end)
+                            TimedString(text=word, start_time=spoken + start, end_time=spoken + end)
                         )
                 elif data.get("type") == "error":
                     logger.error(
@@ -545,22 +570,81 @@ class SynthesizeStream(tts.SynthesizeStream):
                     logger.warning("unexpected message", extra={"lk.pii.data": data})
 
         cartesia_context_id = utils.shortuuid()
-        try:
+        spoken = 0.0  # seconds of audio pushed before the connection took over
+
+        async def _request_sentence(text: str) -> bool:
+            """Speak a sentence with a plain request. False if the connection should speak it."""
+            nonlocal spoken
+            start = spoken
+            audio = self._tts._request_audio(self._opts, text, timeout=self._conn_options.timeout)
+            first = asyncio.ensure_future(audio.__anext__())
+            try:
+                await asyncio.wait(
+                    {first, *self._tts._opening_connection()}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not first.done() and self._tts._has_open_connection():
+                    return False
+
+                if output_emitter.num_segments == 0:
+                    output_emitter.start_segment(segment_id=request_id)
+                data = await first
+                while data:
+                    output_emitter.push(data)
+                    spoken += len(data) / 2 / self._opts.sample_rate  # pcm_s16le, mono
+                    data = await anext(audio, b"")
+            except Exception as e:
+                if spoken > start:
+                    raise
+                logger.warning(
+                    "Cartesia request failed, waiting for the connection",
+                    extra={"exception_type": type(e).__name__},
+                )
+                return False
+            finally:
+                await utils.aio.cancel_and_wait(first)
+                await audio.aclose()
+
+            output_emitter.push_timed_transcript(
+                TimedString(text=text + " ", start_time=start, end_time=spoken)
+            )
+            return True
+
+        async def _speak_task() -> None:
+            ev = await anext(sent_tokenizer_stream, None)
+            # Opening a connection takes longer than speaking a sentence with a plain request, so
+            # the first sentence does not wait for it. The next ones may: the first is playing.
+            while ev is not None:
+                if spoken and (opening := self._tts._opening_connection()):
+                    await asyncio.wait(opening, timeout=spoken / 2)
+                if self._tts._has_open_connection():
+                    break
+                self._mark_started()
+                if not await _request_sentence(ev.token):
+                    break
+                ev = await anext(sent_tokenizer_stream, None)
+            if ev is None:
+                return
+
             async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
                 self._acquire_time = self._tts._pool.last_acquire_time
                 self._connection_reused = self._tts._pool.last_connection_reused
-                tasks = [
-                    asyncio.create_task(_input_task()),
-                    asyncio.create_task(_sentence_stream_task(ws, cartesia_context_id)),
+                ws_tasks = [
+                    asyncio.create_task(_sentence_stream_task(ws, cartesia_context_id, ev)),
                     asyncio.create_task(_recv_task(ws, cartesia_context_id)),
                 ]
-
                 try:
-                    await asyncio.gather(*tasks)
+                    await asyncio.gather(*ws_tasks)
                 finally:
                     input_sent_event.set()
-                    await sent_tokenizer_stream.aclose()
-                    await utils.aio.gracefully_cancel(*tasks)
+                    await utils.aio.gracefully_cancel(*ws_tasks)
+
+        tasks = [asyncio.create_task(_input_task()), asyncio.create_task(_speak_task())]
+        try:
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                await sent_tokenizer_stream.aclose()
+                await utils.aio.gracefully_cancel(*tasks)
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientResponseError as e:

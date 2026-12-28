@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from collections import deque
 from unittest.mock import MagicMock
 
@@ -134,6 +135,8 @@ class _FakeWS:
 class _FakePool:
     def __init__(self, ws: _FakeWS) -> None:
         self._ws = ws
+        self._available = {ws}
+        self._connections = {ws: time.time()}
         self.last_acquire_time = 0.0
         self.last_connection_reused = False
 
@@ -270,3 +273,254 @@ async def test_rest_request_sends_the_configured_api_version_header():
     )
 
     await tts.aclose()
+
+
+# --- speaking does not wait for a connection that is still opening ---
+
+FIRST, SECOND = "Hello there.", "How can I help you today?"
+BY_REQUEST, BY_CONNECTION = b"\x02", b"\x01"
+
+
+class _Cartesia:
+    """Both ways to be heard: POST /tts/bytes and the websocket, each with its own fate."""
+
+    def __init__(
+        self,
+        *,
+        request_takes: float = 0.0,
+        breaks_after: int | None = None,
+        sentence_lasts: float = 0.04,
+    ) -> None:
+        self.requested: list[str] = []
+        self.timeout: aiohttp.ClientTimeout | None = None
+        self.request_fails: Exception | None = None
+        self.connect_fails: Exception | None = None
+        self.may_open = asyncio.Event()
+        self.sockets: list[_FakeWS] = []
+        self._request_takes = request_takes
+        self._breaks_after = breaks_after
+        self.sentence = BY_REQUEST * int(sentence_lasts * 48000)
+
+    def tts(self):  # noqa: ANN201
+        from livekit.agents import tokenize, utils
+        from livekit.plugins.cartesia import TTS
+
+        tts = TTS(
+            api_key=SECRET_API_KEY,
+            tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=5),
+        )
+        tts._ensure_session = lambda: self  # type: ignore[method-assign, return-value]
+        tts._pool = utils.ConnectionPool(connect_cb=self._connect, max_session_duration=300)
+        return tts
+
+    async def _connect(self, timeout: float) -> _FakeWS:
+        await self.may_open.wait()
+        if self.connect_fails is not None:
+            raise self.connect_fails
+        self.sockets.append(_FakeWS())
+        return self.sockets[-1]
+
+    @property
+    def sent(self) -> list[str]:
+        return [p["transcript"].strip() for w in self.sockets for p in w._sent if p["continue"]]
+
+    def post(self, url, *, headers, json, timeout):  # noqa: ANN001, ANN201
+        cartesia = self
+        cartesia.requested.append(json["transcript"])
+        cartesia.timeout = timeout
+
+        class _Content:
+            async def iter_any(self_):  # noqa: ANN202, N805
+                await asyncio.sleep(cartesia._request_takes)
+                for i in range(2):
+                    if i == cartesia._breaks_after:
+                        raise ConnectionError("reset by peer")
+                    yield cartesia.sentence[i::2]
+
+        class _Response:
+            content = _Content()
+
+            async def __aenter__(self_):  # noqa: N805
+                if cartesia.request_fails is not None:
+                    raise cartesia.request_fails
+                return self_
+
+            async def __aexit__(self_, *exc):  # noqa: N805
+                return False
+
+            def raise_for_status(self_) -> None:  # noqa: N805
+                pass
+
+        return _Response()
+
+
+async def _say(tts, text: str) -> bytes:  # noqa: ANN001
+    """The audio of *text*, which has to come in one segment."""
+    from livekit.agents import APIConnectOptions
+
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text(text)
+    stream.end_input()
+
+    async def _events() -> list:
+        return [ev async for ev in stream]
+
+    try:
+        events = await asyncio.wait_for(_events(), 2)
+    finally:
+        await stream.aclose()
+    assert len({ev.segment_id for ev in events}) == 1
+    return b"".join(bytes(ev.frame.data) for ev in events)
+
+
+@pytest.mark.asyncio
+async def test_sentences_go_out_as_requests_while_the_connection_opens():
+    cartesia = _Cartesia()
+    tts = cartesia.tts()
+
+    heard = await _say(tts, f"{FIRST} {SECOND}")
+
+    assert cartesia.requested == [FIRST, SECOND]
+    assert heard == cartesia.sentence * 2
+
+    cartesia.may_open.set()
+    await asyncio.sleep(0.01)
+    await _say(tts, SECOND)  # the connection that was opened meanwhile carries the next line
+    assert cartesia.requested == [FIRST, SECOND]
+    assert cartesia.sent == [SECOND]
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_next_sentence_waits_for_the_connection_while_the_first_is_playing():
+    cartesia = _Cartesia(sentence_lasts=1.0)
+    tts = cartesia.tts()
+    asyncio.get_running_loop().call_later(0.2, cartesia.may_open.set)
+
+    heard = await _say(tts, f"{FIRST} {SECOND}")
+
+    assert cartesia.requested == [FIRST]
+    assert cartesia.sent == [SECOND]
+    assert heard.startswith(cartesia.sentence + BY_CONNECTION)
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_an_open_connection_speaks_everything():
+    cartesia = _Cartesia()
+    cartesia.may_open.set()
+    tts = cartesia.tts()
+    tts.prewarm()
+    await asyncio.sleep(0.01)
+
+    await _say(tts, f"{FIRST} {SECOND}")
+
+    assert cartesia.requested == []
+    assert cartesia.sent == [FIRST, SECOND]
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_sat_too_long_is_replaced_while_a_request_speaks():
+    cartesia = _Cartesia()
+    cartesia.may_open.set()
+    tts = cartesia.tts()
+    tts.prewarm()
+    await asyncio.sleep(0.01)
+    old = cartesia.sockets[0]
+    tts._pool._connections[old] -= 301
+
+    await _say(tts, FIRST)
+    await asyncio.sleep(0.01)
+
+    assert cartesia.requested == [FIRST]
+    assert tts._pool._available == {cartesia.sockets[1]}
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_speech_goes_on_when_no_connection_can_be_opened():
+    cartesia = _Cartesia()
+    cartesia.may_open.set()
+    cartesia.connect_fails = APIStatusError("too many connections", status_code=429)
+    tts = cartesia.tts()
+
+    heard = await _say(tts, f"{FIRST} {SECOND}")
+
+    assert cartesia.requested == [FIRST, SECOND]
+    assert heard == cartesia.sentence * 2
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["it fails", "it is slower than the connection"])
+async def test_the_connection_speaks_what_a_request_could_not(why: str):
+    cartesia = _Cartesia(request_takes=60.0 if "slower" in why else 0.0)
+    cartesia.request_fails = ConnectionError("no route") if "fails" in why else None
+    tts = cartesia.tts()
+    asyncio.get_running_loop().call_later(0.05, cartesia.may_open.set)
+
+    heard = await _say(tts, f"{FIRST} {SECOND}")
+
+    assert cartesia.requested == [FIRST]
+    assert cartesia.sent == [FIRST, SECOND]
+    assert BY_REQUEST not in heard
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_breaks_halfway_is_not_said_again():
+    cartesia = _Cartesia(breaks_after=1)
+    cartesia.may_open.set()
+    tts = cartesia.tts()
+
+    with pytest.raises(APIConnectionError):
+        await _say(tts, f"{FIRST} {SECOND}")
+
+    assert cartesia.sent == []
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_silent_server_is_given_up_in_time():
+    cartesia = _Cartesia()
+    tts = cartesia.tts()
+
+    await _say(tts, FIRST)
+
+    assert cartesia.timeout is not None
+    assert cartesia.timeout.sock_connect == 5.0
+    assert cartesia.timeout.sock_read == 5.0
+    await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_heard_to_its_end_however_the_network_cuts_it():
+    """The mark that ends an HTTP chunk can come later than its data. It is not the end."""
+    from livekit.agents import utils
+
+    async def _serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while (await reader.readline()).strip():
+            pass
+        writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        for _ in range(10):
+            writer.write(b"%x\r\n" % 4800 + BY_REQUEST * 4800)
+            await writer.drain()
+            await asyncio.sleep(0.005)
+            writer.write(b"\r\n")
+            await writer.drain()
+            await asyncio.sleep(0.005)
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    cartesia = _Cartesia()
+    tts = cartesia.tts()
+    async with await asyncio.start_server(_serve, "127.0.0.1", 0) as server:
+        tts._opts.base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        async with utils.http_context.open():
+            tts._ensure_session = utils.http_context.http_session  # type: ignore[method-assign]
+            heard = await _say(tts, FIRST)
+    await tts.aclose()
+
+    assert heard == BY_REQUEST * 48000
