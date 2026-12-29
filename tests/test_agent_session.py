@@ -3195,6 +3195,55 @@ async def test_ignore_word_final_keeps_paused_speech() -> None:
     assert assistant_messages[-1].interrupted is False
 
 
+@pytest.mark.parametrize(
+    "heard, stops",
+    [
+        ([("final", "네")], False),
+        ([("final", "잠시만요")], True),
+        ([("interim", "네"), ("final", "네"), ("final", "잠시만요")], True),
+    ],
+)
+async def test_final_without_interim_is_judged_by_its_own_words(
+    heard: list[tuple[str, str]], stops: bool
+) -> None:
+    """The words of a final count when it is decided whether that final interrupts.
+
+    A provider may finalize a short word that no interim announced. The decision saw only the
+    words before it: a lone "네" paused the agent until the false-interruption timeout, and
+    "잠시만요" after a "네" was taken for a backchannel.
+    """
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Here is a long story for you ... the end.")
+    actions.add_tts(10.0)
+    session = create_session(
+        actions,
+        speed_factor=5.0,
+        can_pause_audio=True,
+        extra_kwargs={"interruption_ignore_words": ["네"]},
+    )
+    stopped: list[bool] = []
+
+    def hear() -> None:
+        assert session._activity is not None and session._activity._audio_recognition is not None
+        for kind, words in heard:
+            session._activity._audio_recognition._process_stt_event(
+                SpeechEvent(
+                    type=SpeechEventType(f"{kind}_transcript"),
+                    alternatives=[SpeechData(language=LanguageCode("ko"), text=words)],
+                )
+            )
+        stopped.append(session.agent_state != "speaking")
+
+    def on_state(ev: AgentStateChangedEvent) -> None:
+        if ev.new_state == "speaking" and not stopped:
+            asyncio.get_running_loop().call_later(0.1, hear)
+
+    session.on("agent_state_changed", on_state)
+    await asyncio.wait_for(run_session(session, MyAgent()), timeout=SESSION_TIMEOUT)
+    assert stopped == [stops]
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 

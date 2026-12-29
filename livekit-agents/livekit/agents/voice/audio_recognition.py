@@ -1896,6 +1896,9 @@ class AudioRecognition:
             if not transcript:
                 return
 
+            # what was said so far, for whoever the hook asks, includes these words also when no
+            # interim announced them
+            self._audio_interim_transcript = transcript
             self._hooks.on_final_transcript(
                 ev,
                 speaking=self._speaking
